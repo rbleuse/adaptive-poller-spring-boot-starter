@@ -1,0 +1,132 @@
+{
+  "groups": [
+    {
+      "name": "adaptive-poller",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
+    },
+    {
+      "name": "adaptive-poller.error-backoff",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
+    }
+  ],
+  "properties": [
+    {
+      "name": "adaptive-poller.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Start the poller when a handler is present.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "defaultValue": true
+    },
+    {
+      "name": "adaptive-poller.max-concurrency",
+      "type": "java.lang.Integer",
+      "description": "Maximum number of items being processed, including callbacks.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "defaultValue": 100
+    },
+    {
+      "name": "adaptive-poller.refill-threshold",
+      "type": "java.lang.Integer",
+      "description": "Free slots that trigger immediate refill. Defaults to the smaller of 10 and max-concurrency.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
+    },
+    {
+      "name": "adaptive-poller.refill-max-wait",
+      "type": "java.time.Duration",
+      "description": "Maximum wait for more slots once one is free.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "defaultValue": "100ms"
+    },
+    {
+      "name": "adaptive-poller.min-wake-interval",
+      "type": "java.time.Duration",
+      "description": "Time to group early signals after an empty or partial claim. Zero allows immediate wake-ups.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "defaultValue": "0ms"
+    },
+    {
+      "name": "adaptive-poller.poll-interval",
+      "type": "java.time.Duration",
+      "description": "Delay after partial claims and fallback for exhausted backoffs.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff.type",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Strategy",
+      "description": "Delay strategy for empty claims.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "exponential"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff.initial-interval",
+      "type": "java.time.Duration",
+      "description": "First delay, also used for every fixed delay.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff.max-interval",
+      "type": "java.time.Duration",
+      "description": "Upper limit for growing delays.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "10s"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff.increment",
+      "type": "java.time.Duration",
+      "description": "Amount added at each linear step.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "adaptive-poller.idle-backoff.multiplier",
+      "type": "java.lang.Double",
+      "description": "Factor applied at each exponential step.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": 2
+    },
+    {
+      "name": "adaptive-poller.error-backoff.type",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Strategy",
+      "description": "Delay strategy for claim errors.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "exponential"
+    },
+    {
+      "name": "adaptive-poller.error-backoff.initial-interval",
+      "type": "java.time.Duration",
+      "description": "First delay, also used for every fixed delay.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "adaptive-poller.error-backoff.max-interval",
+      "type": "java.time.Duration",
+      "description": "Upper limit for growing delays.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "10s"
+    },
+    {
+      "name": "adaptive-poller.error-backoff.increment",
+      "type": "java.time.Duration",
+      "description": "Amount added at each linear step.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": "1s"
+    },
+    {
+      "name": "adaptive-poller.error-backoff.multiplier",
+      "type": "java.lang.Double",
+      "description": "Factor applied at each exponential step.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Backoff",
+      "defaultValue": 2
+    }
+  ]
+}
