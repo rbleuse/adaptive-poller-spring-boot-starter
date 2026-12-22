@@ -98,4 +98,17 @@ publishing {
             artifact(dokkaJavadocJar)
         }
     }
+
+    if (version.toString().endsWith("-SNAPSHOT")) {
+        repositories {
+            maven {
+                name = "centralPortalSnapshots"
+                url = uri("https://central.sonatype.com/repository/maven-snapshots/")
+                credentials {
+                    username = providers.environmentVariable("CENTRAL_PORTAL_USERNAME").orNull
+                    password = providers.environmentVariable("CENTRAL_PORTAL_PASSWORD").orNull
+                }
+            }
+        }
+    }
 }

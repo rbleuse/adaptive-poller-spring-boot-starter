@@ -1,0 +1,32 @@
+name: Publish Maven Snapshot
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency: publish-maven-snapshot
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: 25.0.5
+
+      - name: Test, build and publish to Central Portal Snapshots
+        env:
+          CENTRAL_PORTAL_USERNAME: ${{ secrets.CENTRAL_PORTAL_USERNAME }}
+          CENTRAL_PORTAL_PASSWORD: ${{ secrets.CENTRAL_PORTAL_PASSWORD }}
+        run: |
+          if [[ -z "$CENTRAL_PORTAL_USERNAME" || -z "$CENTRAL_PORTAL_PASSWORD" ]]; then
+            echo "::error::Set CENTRAL_PORTAL_USERNAME and CENTRAL_PORTAL_PASSWORD in GitHub Actions secrets."
+            exit 1
+          fi
+          ./gradlew build publishStarterPublicationToCentralPortalSnapshotsRepository
