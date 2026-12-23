@@ -2,7 +2,7 @@
 java-target = "17"
 kotest = "6.2.7"
 kotlin-runtime = "2.2.21"
-kotlinx-coroutines = "1.10.2"
+kotlinx-coroutines = "1.11.0"
 mockk = "1.14.13"
 spring-boot = "4.0.0"
 
@@ -13,7 +13,7 @@ kotest-assertions-core = { module = "io.kotest:kotest-assertions-core", version.
 kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlin-runtime" }
 kotlin-stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin-runtime" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
-kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test" }
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "kotlinx-coroutines" }
 micrometer-core = { module = "io.micrometer:micrometer-core" }
 mockk = { module = "io.mockk:mockk", version.ref = "mockk" }
 spring-boot-bom = { module = "org.springframework.boot:spring-boot-dependencies", version.ref = "spring-boot" }
