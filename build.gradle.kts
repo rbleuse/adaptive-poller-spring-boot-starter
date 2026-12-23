@@ -41,10 +41,13 @@ dependencies {
     compileOnly(platform(libs.spring.boot.bom))
     compileOnly(libs.spring.boot.autoconfigure)
     compileOnly(libs.micrometer.core)
+    compileOnly(libs.slf4j.api)
     implementation(libs.kotlin.reflect)
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.kotlinx.coroutines.slf4j)
 
     testImplementation(platform(libs.spring.boot.bom))
+    testImplementation(libs.logback.classic)
     testImplementation(libs.micrometer.core)
     testImplementation(libs.spring.boot.autoconfigure)
     testImplementation(libs.spring.boot.test)

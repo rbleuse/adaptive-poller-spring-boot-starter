@@ -11,11 +11,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.slf4j.MDCContext
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.apache.commons.logging.LogFactory
+import org.slf4j.LoggerFactory
 import org.springframework.util.backoff.BackOff
 import org.springframework.util.backoff.BackOffExecution
+import java.util.UUID
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class Poller<T : Any>(
@@ -25,7 +28,7 @@ internal class Poller<T : Any>(
     errorBackoff: BackOff,
 ) {
     companion object {
-        private val logger = LogFactory.getLog(Poller::class.java)
+        private val logger = LoggerFactory.getLogger(Poller::class.java)
 
         private suspend fun checkActive(failure: Throwable) {
             if (failure is VirtualMachineError) throw failure
@@ -58,21 +61,24 @@ internal class Poller<T : Any>(
                 if (claimState.stopped) break
                 if (claimState.pending) idle.reset()
 
-                try {
-                    // Isolate a handler cancelling its own scope from the long-lived dispatcher.
-                    val items = coroutineScope { handler.claim(claimState.free) }
-                    errors.reset()
-                    if (items.isEmpty()) {
-                        pause(idle.next())
-                    } else {
-                        idle.reset()
-                        dispatch(items)
-                        if (items.size < claimState.free) pause(interval)
+                val logContext = MDCContext(mapOf("pollId" to UUID.randomUUID().toString()))
+                withContext(logContext) {
+                    try {
+                        // Isolate a handler cancelling its own scope from the long-lived dispatcher.
+                        val items = coroutineScope { handler.claim(claimState.free) }
+                        errors.reset()
+                        if (items.isEmpty()) {
+                            pause(idle.next())
+                        } else {
+                            idle.reset()
+                            this@supervisorScope.dispatch(items, logContext)
+                            if (items.size < claimState.free) pause(interval)
+                        }
+                    } catch (failure: Throwable) {
+                        checkActive(failure)
+                        logger.error("Polling failed, backing off before retry", failure)
+                        withTimeoutOrNull(errors.next().milliseconds) { state.first { it.stopped } }
                     }
-                } catch (failure: Throwable) {
-                    checkActive(failure)
-                    logger.error("Polling failed, backing off before retry", failure)
-                    withTimeoutOrNull(errors.next().milliseconds) { state.first { it.stopped } }
                 }
             }
         }
@@ -101,13 +107,17 @@ internal class Poller<T : Any>(
     /**
      * Launches a worker for each claimed item, waiting for a free slot as needed.
      * Each worker holds its slot until completion, including any processing callback.
+     * Workers keep the batch logging context and remain children of the polling supervisor.
      * The entire batch is submitted even if a stop is requested.
      */
-    private suspend fun CoroutineScope.dispatch(items: List<T>) {
+    private suspend fun CoroutineScope.dispatch(
+        items: List<T>,
+        logContext: MDCContext,
+    ) {
         for (item in items) {
             if (state.value.free == 0) state.first { it.free > 0 }
             state.update { it.copy(free = it.free - 1) }
-            val worker = launch { process(item) }
+            val worker = launch(logContext) { process(item) }
             worker.invokeOnCompletion { state.update { it.copy(free = it.free + 1) } }
         }
     }

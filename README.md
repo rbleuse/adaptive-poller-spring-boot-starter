@@ -115,6 +115,10 @@ class PollingPolicies {
 
 A custom policy should return a fresh execution from each `start()`. If it throws a recoverable exception, returns `STOP`, or supplies a nonpositive delay, the poller waits one `poll-interval` and creates a fresh execution the next time it needs the policy.
 
+## Logging
+
+Each claim gets a UUID in the SLF4J MDC under `pollId`. The poller and the handler share it for the claim, item processing, and outcome callbacks, including across coroutine dispatcher changes. Add `%X{pollId}` to your Logback pattern to display it. In Spring Boot, you can set `logging.pattern.level` to `"%5p [pollId=%X{pollId:--}]"`.
+
 ## Processing and shutdown
 
 - `claim(limit)` calls are serialized. Return a stable list of at most `limit` non-null items. If the handler returns extra items, the poller submits the whole batch within the concurrency limit before claiming again.
