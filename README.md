@@ -1,21 +1,20 @@
-# adaptive-poller-spring-boot-starter
+# Adaptive Poller Spring Boot Starter
 
-Run one background poller per Spring Boot application. The poller reserves work up to the available capacity, processes items concurrently, and sleeps when the source is empty. Local notifications shorten the wait. Periodic polling still finds work after missed events and on other instances.
+Adaptive Poller runs one background poller per Spring Boot application context. It reserves work up to the available capacity, processes items concurrently, and backs off when the source is empty or a claim fails.
 
-See [how the poller works](docs/adaptive-poller.md) for the claim loop, notifications, backoff and shutdown diagrams.
+**Kotlin only.** The starter supports Kotlin applications and requires a Kotlin `PollingHandler`. The handler API uses suspending functions for claiming, processing, and acknowledging work.
 
 ## Install
 
-The minimum supported versions are **Spring Boot 4.0**, **Java 17**, and **Kotlin 2.2.21**. The build uses Gradle 9.9.4, Kotlin 2.5.0 (language and API level 2.2), Spring Boot 4.0.0 and a JDK 25 toolchain. The published Kotlin standard library and reflection dependencies use version 2.2.21. With JDKs 25 and 17 installed, run these commands in the starter directory.
+The minimum supported versions are Kotlin 2.2.21, Spring Boot 4.0, and JDK 17. Your application provides Spring Boot at runtime through its existing starters and manages the Spring versions. The poller uses Spring Boot as a compile-only dependency.
 
-The application supplies Spring Boot at runtime through its existing Boot starters and controls the Spring versions. The poller declares Spring Boot as a compile-only dependency.
+Use JDK 25 to publish the starter from this checkout to your local Maven repository.
 
-```shell
-./gradlew clean build
+```sh
 ./gradlew publishToMavenLocal
 ```
 
-Use `gradlew.bat` on Windows. The build runs the same tests on JDK 25 and JDK 17. For local development, add the published artifact to your application's `build.gradle.kts`.
+On Windows, run `./gradlew.bat publishToMavenLocal`. In your application's `gradle.properties`, set `adaptivePollerVersion` to the `version` in the starter's [build.gradle.kts](build.gradle.kts). Add the dependency to your application's `build.gradle.kts`.
 
 ```kotlin
 repositories {
@@ -23,17 +22,16 @@ repositories {
     mavenCentral()
 }
 
+val adaptivePollerVersion = providers.gradleProperty("adaptivePollerVersion").get()
+
 dependencies {
-    implementation("io.github.rbleuse:adaptive-poller-spring-boot-starter:0.1.0-SNAPSHOT")
+    implementation("io.github.rbleuse:adaptive-poller-spring-boot-starter:$adaptivePollerVersion")
 }
 ```
 
-Register one Kotlin `PollingHandler` bean. With no handler the starter does nothing. Multiple handlers fail startup. The starter is enabled by default. Set `adaptive-poller.enabled` to `true` to enable it explicitly or `false` to disable it. The supported values are `true` and `false`.
+## Quick start
 
-
-## Kotlin
-
-This small in-memory example uses a thread-safe queue. A durable application should atomically reserve its items and persist their outcomes.
+Add exactly one `PollingHandler` bean to your application. This example reserves items from a thread-safe in-memory queue.
 
 ```kotlin
 import io.github.rbleuse.poller.handler.PollingHandler
@@ -50,20 +48,14 @@ class TaskHandler : PollingHandler<String> {
     override suspend fun process(item: String) {
         println("Processing $item")
     }
-
-    override suspend fun onProcessSuccess(item: String) {
-        println("Completed $item")
-    }
-
-    override suspend fun onProcessFailure(item: String, cause: Throwable) {
-        System.err.println("Failed $item: ${cause.message}")
-    }
 }
 ```
 
+Start your Spring Boot application. The poller prints `Processing one` and `Processing two` in either order. With no handler, Spring skips poller creation. Multiple handlers cause startup to fail.
+
 ## Notify the poller
 
-Inject `PollingTrigger` and call `trigger()` when work is ready. A required dependency makes startup fail if the poller is missing. Use `PollingTrigger?` and `trigger?.trigger()` only if the producer should also run when polling is disabled, the auto-configuration is excluded or no handler is registered.
+Inject `PollingTrigger` and call `trigger()` after making new work visible. If visibility depends on a transaction, signal from an after-commit listener.
 
 ```kotlin
 import io.github.rbleuse.poller.trigger.PollingTrigger
@@ -77,50 +69,31 @@ class WorkNotifications(private val trigger: PollingTrigger) {
 }
 ```
 
-If work becomes available after a transaction commits, call `trigger()` from the application's after-commit listener.
+Signals are local to the application context. Multiple signals coalesce into one pending claim. A signal received during a claim requests a follow-up, and a signal received at full capacity stays pending until a slot opens. A pending signal can skip the refill window when capacity is available. Error backoff still runs to its deadline unless the poller stops.
 
-Signals are local to the application context. A pending flag in a Kotlin `StateFlow` interrupts idle and partial waits and skips the refill window when capacity is available. Signals before the next claim coalesce. A signal during a claim requests one follow-up, so work arriving during a read is visible. When all slots are occupied, the flag stays set until a slot opens. Notifications never bypass error backoff.
-
-By default, notifications wake the poller immediately. To group frequent inserts, set `adaptive-poller.min-wake-interval=25ms`. The window starts when an empty or partial wait begins. Signals received during the claim or the first 25 ms of that wait produce one follow-up at 25 ms. A signal arriving 900 ms into a longer wait wakes the poller immediately. Signals never extend the window. A shorter polling deadline or a stop request takes precedence. Full batches and error backoff are unaffected.
+Notifications wake idle and partial waits immediately by default. Set `adaptive-poller.min-wake-interval=25ms` to group early signals into one wake-up 25 ms after the wait begins. Later signals wake the poller immediately. An earlier polling deadline or a stop request takes precedence. Periodic polling finds work on other instances and after missed notifications.
 
 ## Configuration
 
-The following values show the defaults. If omitted, `refill-threshold` is the smaller of 10 and `max-concurrency`.
+The starter is enabled by default. Set `adaptive-poller.enabled` to `false` to disable it or `true` to enable it explicitly. These are the supported values.
 
-```yaml
-adaptive-poller:
-  enabled: true
-  max-concurrency: 100
-  refill-threshold: 10
-  refill-max-wait: 100ms
-  poll-interval: 1s
-  min-wake-interval: 0ms
-  idle-backoff:
-    type: exponential
-    initial-interval: 1s
-    max-interval: 10s
-    multiplier: 2.0
-    increment: 1s
-  error-backoff:
-    type: exponential
-    initial-interval: 1s
-    max-interval: 10s
-    multiplier: 2.0
-    increment: 1s
-```
+| Property under `adaptive-poller` | Default | Effect |
+| --- | --- | --- |
+| `max-concurrency` | `100` | Maximum simultaneous items per poller, including their callbacks. |
+| `refill-threshold` | Smaller of `10` and `max-concurrency` | Free slots needed to refill immediately. Must be between `1` and `max-concurrency`. |
+| `refill-max-wait` | `100ms` | Maximum wait for the refill threshold once a slot is free. Use `0ms` to refill as soon as capacity is available. |
+| `poll-interval` | `1s` | Wait after a partial batch and fallback delay for a custom backoff. |
+| `min-wake-interval` | `0ms` | Initial part of an empty or partial wait during which signals are grouped. |
+| `idle-backoff` | Exponential, `1s` to `10s`, multiplier `2.0` | Delay after an empty claim. A nonempty claim or a consumed signal resets the sequence. |
+| `error-backoff` | Exponential, `1s` to `10s`, multiplier `2.0` | Delay after a recoverable claim failure. A successful claim resets the sequence, even when it returns no items. |
 
-| Claim result | Next attempt |
-| --- | --- |
-| Full batch | Wait for a free slot, then refill at the threshold or after `refill-max-wait`, whichever comes first. Set the wait to zero for immediate refill. |
-| Partial batch | Wait up to `poll-interval` before checking capacity again. |
-| Empty batch | Apply idle backoff. Work or a notification resets the sequence. |
-| Claim exception | Apply error backoff while existing workers continue. A successful claim, including an empty one, resets the error sequence. |
+After a full batch, the next claim waits for capacity and follows the refill settings. See the [poller design](docs/adaptive-poller.md) for the claim loop, notification timing, backoff, and shutdown.
 
-Both policies accept `fixed`, `linear` and `exponential`. Fixed uses only `initial-interval`. Linear adds `increment` at each step. Exponential multiplies by `multiplier`. Growing delays stop increasing at `max-interval`.
+Both backoff policies accept `type` values `fixed`, `linear`, and `exponential`. All use `initial-interval` (default `1s`). Linear adds `increment` (default `1s`) per step. Exponential applies `multiplier` (default `2.0`). Both growing policies cap the delay at `max-interval` (default `10s`).
 
-Each duration used by the poller must be at least 1 ms and fit in a signed 64-bit millisecond count. Set `refill-max-wait` or `min-wake-interval` to zero to skip its wait. Positive durations shorter than 1 ms are invalid. For longer durations, any fractional millisecond is dropped.
+Durations used by the poller must be at least `1ms` and fit in a signed 64-bit millisecond count. `refill-max-wait` and `min-wake-interval` also accept `0ms`. Positive durations shorter than `1ms` are invalid. Longer durations are truncated to whole milliseconds.
 
-Override either policy with a named Spring `BackOff` bean. The other policy still uses its properties.
+Override either policy with a named Spring `BackOff` bean. Each policy without an override uses its own properties.
 
 ```kotlin
 import org.springframework.context.annotation.Bean
@@ -138,14 +111,27 @@ class PollingPolicies {
 }
 ```
 
-A custom policy should return a fresh execution on each `start()`. If it throws, returns `STOP`, or supplies a nonpositive delay, the poller waits one `poll-interval` and starts a new sequence.
+A custom policy should return a fresh execution from each `start()`. If it throws a recoverable exception, returns `STOP`, or supplies a nonpositive delay, the poller waits one `poll-interval` and creates a fresh execution the next time it needs the policy.
 
 ## Processing and shutdown
 
-- `claim(limit)` calls are serialized. Return a stable list of at most `limit` non-null items. Even if a handler returns extra items, the poller processes the entire batch within the concurrency bound before claiming again.
-- Processing and callbacks may run concurrently with other items and the next claim. A slot stays occupied through the callback. Both callbacks default to no-ops.
-- A processing exception invokes `onProcessFailure`, where your application can log the cause. Successful processing invokes `onProcessSuccess`. The poller logs callback failures. A failed success callback never invokes `onProcessFailure` or automatically repeats processing. Handle item retries and reconciliation in your application.
-- Each instance has its own concurrency limit. Coordinate reservations in the shared source and make processing idempotent. Use leases or another recovery mechanism for crashes, failed acknowledgments and forced cancellation.
-- On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits and drains the current claim, all returned items and their callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction proceeds before draining finishes, outstanding coroutines are cancelled and processing that returns after cancellation skips its callback. Use bounded I/O timeouts for blocking operations.
+- `claim(limit)` calls are serialized. Return a stable list of at most `limit` non-null items. If the handler returns extra items, the poller submits the whole batch within the concurrency limit before claiming again.
+- `onProcessSuccess(item)` and `onProcessFailure(item, cause)` default to no-ops. Processing and callbacks can overlap other items and the next claim. Each item holds a slot through its callback. The poller calls the callback for the processing outcome and logs recoverable callback failures. Your application handles item retries and reconciliation, including when an acknowledgment fails.
+- Each instance has its own concurrency limit. In a shared work source, reserve items atomically, persist their outcomes, and make processing idempotent. Leases or another recovery mechanism can recover work after crashes, failed acknowledgments, and forced cancellation.
+- On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits, and drains any admitted claim and its items and callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction starts before the drain finishes, the poller cancels outstanding coroutines. Processing that returns after cancellation skips its callback. Use bounded I/O timeouts for blocking operations.
 
-When Micrometer is present and Spring can select a `MeterRegistry`, the gauge `adaptive.poller.in.flight` reports occupied slots, including callbacks. Micrometer is optional.
+If Micrometer is present and Spring can select a `MeterRegistry`, the `adaptive.poller.in.flight` gauge reports occupied slots, including callbacks.
+
+## Development
+
+Use JDK 25 to build the starter and install JDK 17 for the runtime tests. The included Gradle wrapper runs the test suite on both JDKs as part of the build.
+
+```sh
+./gradlew clean build
+```
+
+On Windows, run `./gradlew.bat clean build`. See [the build script](build.gradle.kts), [version catalog](gradle/libs.versions.toml), and [wrapper settings](gradle/wrapper/gradle-wrapper.properties) for toolchain and dependency versions.
+
+## License
+
+License terms are unspecified in this repository.

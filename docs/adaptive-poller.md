@@ -2,7 +2,7 @@
 
 ## 1. Startup
 
-[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates a poller when the starter is enabled and exactly one Kotlin `PollingHandler` is registered. Each `start()` after the previous job completes creates a fresh loop with all slots free and both backoff sequences reset.
+[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates a poller when the starter is enabled and exactly one Kotlin `PollingHandler` is registered. The first `start()` and any `start()` after job completion create a fresh loop with all slots free and both backoff sequences reset.
 
 ```mermaid
 ---
@@ -19,21 +19,24 @@ config:
     edgeLabelBackground: "#181818"
 ---
 flowchart TB
-    config{"Enabled?"}:::control
-    candidates{"How many PollingHandler beans?"}:::control
-    skip("Skip poller creation"):::base
+    config{"adaptive-poller.enabled<br/>true or unset?"}:::control
+    handlers{"PollingHandler beans?"}:::control
+    skip("Skip auto-configuration"):::base
     fail("Fail startup"):::failure
-    create("<b>adaptivePoller()</b><br/>Bind settings and use the two backoff policies"):::base
-    start("<b>start()</b><br/>Create a fresh Poller and launch run()"):::control
-    gauge("Register adaptive.poller.in.flight<br/>when Micrometer and a selectable registry are available"):::base
+    create("⚙ <b>adaptivePoller()</b><br/>Use the single handler, bound settings<br/>and the two named backoff policies"):::base
+    metrics{"Micrometer present and<br/>a registry selected by ifUnique?"}:::control
+    gauge("Register adaptive.poller.in.flight<br/>after singleton initialization"):::base
+    start("▶ <b>start()</b><br/>Create a fresh Poller and launch run()"):::control
 
-    config -->|"Yes or unset"| candidates
+    config -->|"Yes"| handlers
     config -->|"No"| skip
-    candidates -->|"None"| skip
-    candidates -->|"One"| create
-    candidates -->|"Multiple"| fail
-    create -->|"Lifecycle start"| start
-    create -.-> gauge
+    handlers -->|"None"| skip
+    handlers -->|"One"| create
+    handlers -->|"Multiple"| fail
+    create --> metrics
+    metrics -->|"Yes"| gauge
+    metrics -->|"No"| start
+    gauge --> start
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -62,21 +65,26 @@ config:
     edgeLabelBackground: "#181818"
 ---
 flowchart TB
-    slots("<b>awaitClaimCapacity()</b><br/>Wait for a free slot, then for the refill threshold,<br/>timeout or pending signal"):::control
+    slots("⏱ <b>awaitClaimCapacity()</b><br/>Wait for a free slot or stop.<br/>Below the threshold, wait for refill,<br/>a pending signal, timeout or stop."):::control
+    snapshot("Snapshot free slots and clear the pending flag"):::control
     drain("Exit the claim loop<br/>Wait for active workers"):::base
-    claim("<b>claim(free)</b><br/>Use the capacity snapshot<br/>Reset idle backoff if a signal was consumed"):::base
-    empty("Reset error backoff<br/>Wait for the next idle delay"):::wait
-    dispatch("Reset both backoffs<br/><b>dispatch(items)</b><br/>Take a slot before starting each worker"):::work
-    partial("Wait up to poll-interval"):::wait
-    retry("Log the error and wait<br/>for the next error delay"):::failure
+    claim("<b>handler.claim(free)</b><br/>Reset idle backoff first if the snapshot had a signal"):::base
+    reset("Reset error backoff after a successful claim"):::base
+    empty("⏱ <b>pause(idle.next())</b>"):::wait
+    dispatch("⚙ Reset idle backoff<br/><b>dispatch(items)</b><br/>Wait for a slot before launching each worker"):::work
+    partial("⏱ <b>pause(poll-interval)</b>"):::wait
+    retry("Log the failure and wait<br/>for the next error delay"):::failure
 
-    slots -->|"Stop requested"| drain
-    slots -->|"Consume pending signal, if any"| claim
-    claim -->|"Empty batch"| empty
-    claim -->|"Nonempty batch"| dispatch
+    slots --> snapshot
+    snapshot -->|"Stopped"| drain
+    snapshot -->|"Running"| claim
+    claim -->|"Returned a batch"| reset
     claim -->|"Recoverable failure"| retry
-    dispatch -->|"At least as many items as requested"| slots
-    dispatch -->|"Partial batch"| partial
+    reset -->|"Empty"| empty
+    reset -->|"Nonempty"| dispatch
+    dispatch -->|"Batch size at least the requested limit"| slots
+    dispatch -->|"Batch size below the requested limit"| partial
+    dispatch -->|"Recoverable failure"| retry
     empty & partial -->|"Timeout, eligible signal or stop()"| slots
     retry -->|"Timeout or stop()"| slots
 
@@ -87,13 +95,13 @@ flowchart TB
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A pending signal skips the refill window once a slot is free.
+By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A pending signal skips the refill window once a slot is free. Setting `refill-max-wait` to zero also skips the window.
 
-`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already running can continue during the next claim or an error delay. Cancellation of the polling job and a `VirtualMachineError` from the claim path propagate out of the loop.
+`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. Cancellation of the polling job and a `VirtualMachineError` from the claim or dispatch path propagate out of the loop.
 
 ## 3. Local notifications
 
-The application calls [PollingTrigger.trigger()](../src/main/kotlin/io/github/rbleuse/poller/trigger/PollingTrigger.kt) when new work becomes visible. If visibility depends on a transaction, the application calls it after commit.
+The application calls [PollingTrigger.trigger()](../src/main/kotlin/io/github/rbleuse/poller/trigger/PollingTrigger.kt) when new work becomes visible. `AdaptivePoller` implements this interface and forwards the signal to the current `Poller` when one exists. If visibility depends on a transaction, the application calls it after commit.
 
 ```mermaid
 ---
@@ -107,25 +115,33 @@ config:
 ---
 sequenceDiagram
     participant A as Application
-    participant T as PollingTrigger
+    participant T as AdaptivePoller (PollingTrigger)
     participant P as Poller
-    participant H as Handler
+    participant H as PollingHandler
 
-    P->>P: Snapshot available slots and clear pending
+    P->>P: Snapshot free slots and clear pending
     P->>H: claim(limit)
-    loop Signals while claim is in progress
+    loop Signals while the claim is in progress
         A->>T: trigger()
-        T->>P: Set pending = true
+        T->>P: trigger() sets pending = true
     end
-    H-->>P: Claim completes
-    opt Empty or partial batch with min-wake-interval enabled
-        Note over P: Start the window at the beginning of the pause.<br/>An earlier poll deadline or stop takes precedence.
-        A->>T: More signals during the window
-        T->>P: Keep pending = true without restarting the timer
+    H-->>P: Claim returns or throws
+    alt Empty batch or a partial batch after dispatch
+        Note over P: ⏱ Start the pause and any min-wake-interval window together.
+        opt More signals during the window
+            A->>T: trigger()
+            T->>P: Keep pending = true without restarting the window
+        end
+        Note over P: Once the window ends, a pending signal ends the pause.<br/>The pause deadline or stop can end it earlier.
+    else Full batch after dispatch
+        Note over P: Proceed directly to the capacity check.
+    else Recoverable claim or dispatch failure
+        Note over P: Error backoff waits for its deadline or stop.
     end
-    Note over P: After the window, a pending signal ends the pause.<br/>Any error delay runs to its deadline unless stopped.
-    P->>P: Wait for capacity, consume pending and reset idle backoff
-    P->>H: claim(current free slots)
+    opt Loop continues
+        P->>P: Wait for capacity, consume pending and reset idle backoff
+        P->>H: claim(current free slots)
+    end
 ```
 
 With `min-wake-interval: 0ms` (the default), a signal interrupts an empty or partial wait immediately. With `25ms`, signals at 5 ms and 20 ms into the same pause cause one wake-up at 25 ms. A first signal at 30 ms wakes the poller at 30 ms. A 10 ms polling deadline still fires at 10 ms. Full batches never enter this pause.
@@ -151,16 +167,17 @@ config:
     edgeLabelBackground: "#181818"
 ---
 flowchart TB
-    take("Occupy one slot"):::control
-    processItem("<b>process(item)</b>"):::work
+    take("Occupy one slot and launch a worker"):::control
+    processItem("⚙ <b>process(item)</b>"):::work
     success("<b>onProcessSuccess(item)</b>"):::work
-    failure("<b>onProcessFailure(item, cause)</b><br/>Application may log the cause"):::failure
+    failure("<b>onProcessFailure(item, cause)</b>"):::failure
     log("Log callback failure"):::failure
     release("<b>invokeOnCompletion</b><br/>Release the slot"):::control
 
     take --> processItem
-    processItem -->|"Success"| success
-    processItem -->|"Recoverable failure"| failure
+    take -.->|"Cancelled before the worker starts"| release
+    processItem -->|"Returned normally and worker active"| success
+    processItem -->|"Recoverable failure and worker active"| failure
     processItem -.->|"Worker cancelled or VM error"| release
     success & failure -->|"Callback completes"| release
     success & failure -->|"Recoverable callback failure"| log
@@ -182,7 +199,7 @@ With default settings and no signals, the first six claims in the [virtual-time 
 ---
 config:
   theme: dark
-  themeCSS: "* { font-family: 'Segoe UI', sans-serif !important; }"
+  themeCSS: ".bar-plot-0 rect:nth-of-type(7) { fill: #159650 !important; stroke: #159650 !important; }"
   xyChart:
     width: 800
     height: 340
@@ -208,6 +225,8 @@ xychart-beta
     bar [1, 2, 4, 8, 10, 10, 1, 1, 2]
 ```
 
+Blue bars show idle backoff after empty batches. The green bar shows the polling interval after the partial batch.
+
 With the default [backoff settings](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerProperties.kt), both idle and error delays double from 1 s to a maximum of 10 s. The sequences advance independently. A nonempty batch or a consumed notification resets the idle sequence. Any successful claim, including an empty one, resets the error sequence. The partial batch in the chart resets idle backoff and waits up to `poll-interval` (1 s by default).
 
 If a custom policy returns a nonpositive delay, including `STOP`, or throws a recoverable exception, the loop uses `poll-interval` for that wait and starts a fresh execution the next time it needs that policy.
@@ -231,19 +250,59 @@ sequenceDiagram
     participant A as AdaptivePoller
     participant P as Poller
     participant W as Workers
+    participant J as Polling job
 
     S->>A: stop(callback)
-    A->>P: stop()
-    P->>P: Set stopped = true
-    alt Waiting for capacity or a delay
-        Note over P: Wake the wait and exit the claim loop
-    else A claim was already admitted or a batch is being submitted
-        P->>W: Submit all remaining items as slots open
+    alt No polling job
+        A->>S: callback.run() immediately
+    else Polling job exists
+        A->>P: stop() sets stopped = true
+        A->>J: Register callback with invokeOnCompletion
+        alt Waiting for claim capacity or a polling delay
+            Note over P: Wake the wait and exit the claim loop.
+        else A claim was admitted or its batch is being dispatched
+            Note over P: Let the claim finish if it is still in progress.
+            P->>W: Submit remaining items from the batch as slots open
+        end
+        Note over P,W: ⏱ supervisorScope waits for workers and their callbacks.
+        opt Workers still active
+            W-->>P: Worker completions release slots
+        end
+        P-->>J: run() returns after draining
+        J-->>S: Run the registered callback
     end
-    Note over P,W: The supervisorScope waits for workers and their callbacks.
-    W-->>P: Worker completions release slots
-    P-->>A: Polling job completes
-    A-->>S: callback.run()
 ```
 
-`stop()` without a callback blocks until the job completes. If Spring's shutdown phase times out and the job is still draining, `destroy()` requests cancellation. The [lifecycle unit test](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) covers draining through the callback and restarting with fresh state. The [starter integration tests](../src/test/kotlin/io/github/rbleuse/poller/StarterIntegrationTest.kt) cover cancellation when the Spring context closes.
+A callback registered after the job has already completed runs immediately. `stop()` without a callback blocks until the job completes. If Spring's shutdown phase times out and the job is still draining, `destroy()` requests cancellation. The [lifecycle unit test](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) covers draining through the callback and restarting with fresh state. The [starter integration tests](../src/test/kotlin/io/github/rbleuse/poller/StarterIntegrationTest.kt) cover cancellation when the Spring context closes.
+
+In this example, all 100 slots are occupied at `stop()` and the batch has already been dispatched. Workers and their callbacks finish by 19 s, within the illustrated 30 s shutdown phase.
+
+```mermaid
+---
+config:
+  theme: dark
+  themeCSS: "* { font-family: 'Segoe UI', sans-serif !important; }"
+  xyChart:
+    width: 1000
+    height: 340
+  themeVariables:
+    fontFamily: "Segoe UI, sans-serif"
+    xyChart:
+      backgroundColor: "#181818"
+      titleColor: "#ffffff"
+      xAxisTitleColor: "#f1f5f9"
+      yAxisTitleColor: "#f1f5f9"
+      xAxisLabelColor: "#d1d5db"
+      yAxisLabelColor: "#d1d5db"
+      xAxisLineColor: "#66717e"
+      yAxisLineColor: "#66717e"
+      xAxisTickColor: "#66717e"
+      yAxisTickColor: "#66717e"
+      plotColorPalette: "#159650"
+---
+xychart-beta
+    title "Occupied slots after stop()"
+    x-axis "Seconds since stop()" [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    y-axis "Occupied slots" 0 --> 100
+    line [100, 100, 82, 82, 47, 47, 25, 25, 25, 10, 10, 10, 10, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+```
