@@ -21,8 +21,8 @@ import kotlin.time.Duration.Companion.milliseconds
 internal class Poller<T : Any>(
     private val handler: PollingHandler<T>,
     private val properties: AdaptivePollerProperties,
-    idleBackoff: BackOff = properties.idleBackoff.create(),
-    errorBackoff: BackOff = properties.errorBackoff.create(),
+    idleBackoff: BackOff,
+    errorBackoff: BackOff,
 ) {
     companion object {
         private val logger = LogFactory.getLog(Poller::class.java)
@@ -79,9 +79,9 @@ internal class Poller<T : Any>(
 
     private suspend fun awaitClaimCapacity(): State {
         val available = state.first { it.stopped || it.free > 0 }
-        if (!available.stopped && !available.pending && available.free < properties.refillThreshold) {
+        if (!available.stopped && available.free < properties.refillThreshold) {
             withTimeoutOrNull(properties.refillMaxWaitMillis.milliseconds) {
-                state.first { it.stopped || it.pending || it.free >= properties.refillThreshold }
+                state.first { it.stopped || it.free >= properties.refillThreshold }
             }
         }
         // Only this loop consumes slots. A signal arriving after this snapshot belongs to the next claim.

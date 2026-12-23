@@ -62,14 +62,16 @@ import io.github.rbleuse.poller.trigger.PollingTrigger
 import org.springframework.stereotype.Component
 
 @Component
-class WorkNotifications(private val trigger: PollingTrigger) {
+class WorkNotifications(private val trigger: PollingTrigger?) {
     fun ready() {
-        trigger.trigger()
+        trigger?.trigger()
     }
 }
 ```
 
-Signals are local to the application context. Multiple signals coalesce into one pending claim. A signal received during a claim requests a follow-up, and a signal received at full capacity stays pending until a slot opens. A pending signal can skip the refill window when capacity is available. Error backoff still runs to its deadline unless the poller stops.
+Use nullable injection as above when the poller can be disabled or no handler is registered. A handler can also inject the trigger directly or through another bean.
+
+Signals are local to the application context. Multiple signals coalesce into one pending claim. A signal received during a claim requests a follow-up. If the poller must wait for capacity, the signal stays pending until the next claim. The refill threshold and maximum wait still apply, so a busy poller can group free slots into a single claim. Error backoff still runs to its deadline unless the poller stops.
 
 Notifications wake idle and partial waits immediately by default. Set `adaptive-poller.min-wake-interval=25ms` to group early signals into one wake-up 25 ms after the wait begins. Later signals wake the poller immediately. An earlier polling deadline or a stop request takes precedence. Periodic polling finds work on other instances and after missed notifications.
 
@@ -116,11 +118,14 @@ A custom policy should return a fresh execution from each `start()`. If it throw
 ## Processing and shutdown
 
 - `claim(limit)` calls are serialized. Return a stable list of at most `limit` non-null items. If the handler returns extra items, the poller submits the whole batch within the concurrency limit before claiming again.
-- `onProcessSuccess(item)` and `onProcessFailure(item, cause)` default to no-ops. Processing and callbacks can overlap other items and the next claim. Each item holds a slot through its callback. The poller calls the callback for the processing outcome and logs recoverable callback failures. Your application handles item retries and reconciliation, including when an acknowledgment fails.
+- `onProcessSuccess(item)` and `onProcessFailure(item, cause)` default to no-ops. Processing and callbacks can overlap other items and the next claim. Each item holds a slot through its callback. The poller calls the callback for the processing outcome and logs recoverable callback failures. Your application handles item retries and reconciliation, including when an acknowledgment fails. Schedule retries with a delay if a failed item would otherwise be immediately eligible for another claim.
 - Each instance has its own concurrency limit. In a shared work source, reserve items atomically, persist their outcomes, and make processing idempotent. Leases or another recovery mechanism can recover work after crashes, failed acknowledgments, and forced cancellation.
-- On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits, and drains any admitted claim and its items and callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction starts before the drain finishes, the poller cancels outstanding coroutines. Processing that returns after cancellation skips its callback. Use bounded I/O timeouts for blocking operations.
+- Configure I/O timeouts in the client used by the handler. A stuck claim prevents any further claims, and stuck processing or callbacks can occupy all slots.
+- On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits, and drains any admitted claim and its items and callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction starts before the drain finishes, the poller cancels outstanding coroutines. Processing that returns after cancellation skips its callback.
 
 If Micrometer is present and Spring can select a `MeterRegistry`, the `adaptive.poller.in.flight` gauge reports occupied slots, including callbacks.
+
+Inject `io.github.rbleuse.poller.status.PollingStatus` to observe a failure that ended the local polling loop. Its `failure` property contains the cause until a fresh run starts. Graceful shutdown and forced cancellation leave the status clear on a healthy run. Applications can use this status in their own health checks. Use nullable injection if the poller is optional.
 
 ## Development
 

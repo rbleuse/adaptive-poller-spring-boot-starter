@@ -2,7 +2,7 @@
 
 ## 1. Startup
 
-[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates a poller when the starter is enabled and exactly one Kotlin `PollingHandler` is registered. The first `start()` and any `start()` after job completion create a fresh loop with all slots free and both backoff sequences reset.
+[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates a poller when the starter is enabled and at least one Kotlin `PollingHandler` is registered. At `start()`, the poller resolves and requires a single handler before launching the loop. This lets the handler or its dependencies inject `PollingTrigger`. The first `start()` and any `start()` after job completion create a fresh loop with all slots free and both backoff sequences reset.
 
 ```mermaid
 ---
@@ -23,20 +23,22 @@ flowchart TB
     handlers{"PollingHandler beans?"}:::control
     skip("Skip auto-configuration"):::base
     fail("Fail startup"):::failure
-    create("⚙ <b>adaptivePoller()</b><br/>Use the single handler, bound settings<br/>and the two named backoff policies"):::base
+    create("⚙ <b>adaptivePoller()</b><br/>Keep the handler provider, bound settings<br/>and the two named backoff policies"):::base
     metrics{"Micrometer present and<br/>a registry selected by ifUnique?"}:::control
     gauge("Register adaptive.poller.in.flight<br/>after singleton initialization"):::base
-    start("▶ <b>start()</b><br/>Create a fresh Poller and launch run()"):::control
+    resolve{"<b>start()</b><br/>Exactly one handler?"}:::control
+    start("▶ Create a fresh Poller and launch run()"):::base
 
     config -->|"Yes"| handlers
     config -->|"No"| skip
     handlers -->|"None"| skip
-    handlers -->|"One"| create
-    handlers -->|"Multiple"| fail
+    handlers -->|"At least one"| create
     create --> metrics
     metrics -->|"Yes"| gauge
-    metrics -->|"No"| start
-    gauge --> start
+    metrics -->|"No"| resolve
+    gauge --> resolve
+    resolve -->|"Yes"| start
+    resolve -->|"No"| fail
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -65,7 +67,7 @@ config:
     edgeLabelBackground: "#181818"
 ---
 flowchart TB
-    slots("⏱ <b>awaitClaimCapacity()</b><br/>Wait for a free slot or stop.<br/>Below the threshold, wait for refill,<br/>a pending signal, timeout or stop."):::control
+    slots("⏱ <b>awaitClaimCapacity()</b><br/>Wait for a free slot or stop.<br/>Below the threshold, wait for the<br/>threshold, timeout or stop."):::control
     snapshot("Snapshot free slots and clear the pending flag"):::control
     drain("Exit the claim loop<br/>Wait for active workers"):::base
     claim("<b>handler.claim(free)</b><br/>Reset idle backoff first if the snapshot had a signal"):::base
@@ -95,7 +97,7 @@ flowchart TB
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A pending signal skips the refill window once a slot is free. Setting `refill-max-wait` to zero also skips the window.
+By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A signal stays pending through the refill wait. Setting `refill-max-wait` to zero skips the window.
 
 `claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. Cancellation of the polling job and a `VirtualMachineError` from the claim or dispatch path propagate out of the loop.
 
@@ -146,7 +148,7 @@ sequenceDiagram
 
 With `min-wake-interval: 0ms` (the default), a signal interrupts an empty or partial wait immediately. With `25ms`, signals at 5 ms and 20 ms into the same pause cause one wake-up at 25 ms. A first signal at 30 ms wakes the poller at 30 ms. A 10 ms polling deadline still fires at 10 ms. Full batches never enter this pause.
 
-Signals coalesce until the next request snapshot. A signal arriving after that snapshot belongs to the following claim. The pending flag stays set while capacity is full or an error delay is active. When the application sends no signal, timeouts still drive polling.
+Signals coalesce until the next request snapshot. A signal arriving after that snapshot belongs to the following claim. The pending flag stays set while capacity is full, a refill is waiting, or an error delay is active. When the application sends no signal, timeouts still drive polling.
 
 ## 4. Processing and callbacks
 
@@ -189,7 +191,7 @@ flowchart TB
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-Both callbacks default to no-ops. The application owns retries for individual items, including recovery when a callback fails. The completion hook releases the slot even if cancellation prevents the worker from starting.
+Both callbacks default to no-ops. The application owns retries for individual items, including recovery when a callback fails and delaying retries when an item would otherwise be immediately claimable again. The completion hook releases the slot even if cancellation prevents the worker from starting. Persistent reservations must support recovery after forced cancellation or a crash.
 
 ## 5. Time between claims
 
@@ -274,6 +276,8 @@ sequenceDiagram
 ```
 
 A callback registered after the job has already completed runs immediately. `stop()` without a callback blocks until the job completes. If Spring's shutdown phase times out and the job is still draining, `destroy()` requests cancellation. The [lifecycle unit test](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) covers draining through the callback and restarting with fresh state. The [starter integration tests](../src/test/kotlin/io/github/rbleuse/poller/StarterIntegrationTest.kt) cover cancellation when the Spring context closes.
+
+[PollingStatus.failure](../src/main/kotlin/io/github/rbleuse/poller/status/PollingStatus.kt) exposes the cause of an unrecoverable loop failure until a new run starts. Applications can monitor this state separately from the processing gauge.
 
 In this example, all 100 slots are occupied at `stop()` and the batch has already been dispatched. Workers and their callbacks finish by 19 s, within the illustrated 30 s shutdown phase.
 

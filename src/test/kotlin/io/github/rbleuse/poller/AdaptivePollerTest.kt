@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AdaptivePollerTest {
     @Test
@@ -27,7 +28,7 @@ class AdaptivePollerTest {
                 }
             }
         val properties = AdaptivePollerProperties(maxConcurrency = 1)
-        val poller = AdaptivePoller(handler, properties, properties.idleBackoff.create(), properties.errorBackoff.create())
+        val poller = AdaptivePoller({ handler }, properties, properties.createIdleBackoff(), properties.createErrorBackoff())
 
         try {
             poller.start()
@@ -40,11 +41,45 @@ class AdaptivePollerTest {
             finishFirstCallback.complete(Unit)
             stopped.await(5, TimeUnit.SECONDS) shouldBe true
             poller.isRunning shouldBe false
+            poller.failure shouldBe null
             poller.inFlight shouldBe 0
             callbacks.isEmpty() shouldBe true
 
             poller.start()
             callbacks.poll(5, TimeUnit.SECONDS) shouldBe 2
+        } finally {
+            poller.destroy()
+        }
+    }
+
+    @Test
+    fun `a failure that terminates the loop is visible until the next run`() {
+        val claims = LinkedBlockingQueue<Unit>()
+        val failNextClaim = AtomicBoolean(true)
+        val cause = StackOverflowError("Fatal claim")
+        val handler =
+            object : PollingHandler<Int> {
+                override suspend fun claim(limit: Int): List<Int> {
+                    claims.add(Unit)
+                    if (failNextClaim.getAndSet(false)) throw cause
+                    return emptyList()
+                }
+
+                override suspend fun process(item: Int) = Unit
+            }
+        val properties = AdaptivePollerProperties()
+        val poller = AdaptivePoller({ handler }, properties, properties.createIdleBackoff(), properties.createErrorBackoff())
+
+        try {
+            poller.start()
+            claims.poll(5, TimeUnit.SECONDS) shouldBe Unit
+            poller.stop()
+            poller.isRunning shouldBe false
+            poller.failure shouldBe cause
+
+            poller.start()
+            claims.poll(5, TimeUnit.SECONDS) shouldBe Unit
+            poller.failure shouldBe null
         } finally {
             poller.destroy()
         }

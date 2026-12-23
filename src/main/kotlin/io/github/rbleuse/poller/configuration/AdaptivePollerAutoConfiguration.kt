@@ -46,7 +46,7 @@ class AdaptivePollerAutoConfiguration {
      */
     @Bean(defaultCandidate = false)
     @ConditionalOnMissingBean(name = [IDLE_BACKOFF_BEAN_NAME])
-    fun adaptivePollerIdleBackOff(properties: AdaptivePollerProperties): BackOff = properties.idleBackoff.create()
+    fun adaptivePollerIdleBackOff(properties: AdaptivePollerProperties): BackOff = properties.createIdleBackoff()
 
     /**
      * Supplies the default policy for failed claims. A bean named `adaptivePollerErrorBackOff`
@@ -57,17 +57,16 @@ class AdaptivePollerAutoConfiguration {
      */
     @Bean(defaultCandidate = false)
     @ConditionalOnMissingBean(name = [ERROR_BACKOFF_BEAN_NAME])
-    fun adaptivePollerErrorBackOff(properties: AdaptivePollerProperties): BackOff = properties.errorBackoff.create()
+    fun adaptivePollerErrorBackOff(properties: AdaptivePollerProperties): BackOff = properties.createErrorBackoff()
 
     /**
-     * Creates the poller from the single handler supplied by the application context.
+     * Creates the poller. [AdaptivePoller.start] resolves the handler and requires exactly one candidate.
      *
      * @param handlers provider of Kotlin suspending handlers
      * @param properties settings for polling and processing
      * @param idleBackoff delay policy after empty claims
      * @param errorBackoff delay policy after failed claims
      * @return the lifecycle-managed poller
-     * @throws IllegalArgumentException if the provider supplies anything other than one handler
      */
     @Bean(ADAPTIVE_POLLER_BEAN_NAME)
     internal fun adaptivePoller(
@@ -75,13 +74,19 @@ class AdaptivePollerAutoConfiguration {
         properties: AdaptivePollerProperties,
         @Qualifier(IDLE_BACKOFF_BEAN_NAME) idleBackoff: BackOff,
         @Qualifier(ERROR_BACKOFF_BEAN_NAME) errorBackoff: BackOff,
-    ): AdaptivePoller {
-        val candidates = handlers.toList()
-        require(candidates.size == 1) {
-            "Declare exactly one PollingHandler, found ${candidates.size}"
-        }
-        return AdaptivePoller(candidates.single(), properties, idleBackoff, errorBackoff)
-    }
+    ): AdaptivePoller =
+        AdaptivePoller(
+            resolveHandler = {
+                val candidates = handlers.toList()
+                require(candidates.size == 1) {
+                    "Declare exactly one PollingHandler, found ${candidates.size}"
+                }
+                candidates.single()
+            },
+            properties = properties,
+            idleBackoff = idleBackoff,
+            errorBackoff = errorBackoff,
+        )
 
     /** Configures the poller's metrics when Micrometer is on the classpath. */
     @ConditionalOnClass(MeterRegistry::class)
