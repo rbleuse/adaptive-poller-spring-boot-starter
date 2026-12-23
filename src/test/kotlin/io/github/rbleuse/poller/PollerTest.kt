@@ -21,6 +21,8 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.util.backoff.FixedBackOff
 import java.time.Duration
 import kotlin.coroutines.Continuation
@@ -40,13 +42,18 @@ class PollerTest {
 
     private val defaults = AdaptivePollerProperties()
 
+    private fun createPoller(
+        handler: PollingHandler<Int>,
+        properties: AdaptivePollerProperties,
+    ) = Poller(handler, properties, properties.createIdleBackoff(), properties.createErrorBackoff())
+
     @Test
     fun `empty claims back off to the cap and partial work resets the sequence`() =
         runTest {
             val start = testScheduler.timeSource.markNow()
             val times = mutableListOf<Long>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         times.add(start.elapsedNow().inWholeMilliseconds)
                         if (times.size == 7) listOf(1) else emptyList()
@@ -67,7 +74,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             val times = mutableListOf<Long>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         times.add(start.elapsedNow().inWholeMilliseconds)
                         if (times.size == 4) listOf(1) else emptyList()
@@ -96,7 +103,7 @@ class PollerTest {
                     if (times.size == 1) delay(50.milliseconds)
                     emptyList()
                 })
-            val poller = Poller(work, defaults.copy(minWakeInterval = Duration.ofMillis(25)))
+            val poller = createPoller(work, defaults.copy(minWakeInterval = Duration.ofMillis(25)))
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(10.milliseconds)
             poller.trigger()
@@ -120,7 +127,7 @@ class PollerTest {
                     times.add(start.elapsedNow().inWholeMilliseconds)
                     listOf(1)
                 })
-            val poller = Poller(work, defaults.copy(minWakeInterval = Duration.ofMillis(25)))
+            val poller = createPoller(work, defaults.copy(minWakeInterval = Duration.ofMillis(25)))
             val job = launch { poller.run() }
             repeat(19) {
                 testScheduler.advanceTimeBy(5.milliseconds)
@@ -138,7 +145,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             var claims = 0
             val settings = defaults.copy(minWakeInterval = Duration.ofMillis(25), pollInterval = Duration.ofMillis(10))
-            val poller = Poller(handler({ listOf(++claims) }), settings)
+            val poller = createPoller(handler({ listOf(++claims) }), settings)
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(11.milliseconds)
             poller.trigger()
@@ -154,7 +161,7 @@ class PollerTest {
             val pending = CompletableDeferred<Unit>()
             var calls = 0
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         calls++
                         pending.await()
@@ -174,13 +181,14 @@ class PollerTest {
             job.join()
         }
 
-    @Test
-    fun `full capacity retains notifications until one slot becomes free`() =
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `notifications at capacity or during refill cannot shorten the refill wait`(signalAtCapacity: Boolean) =
         runTest {
             val start = testScheduler.timeSource.markNow()
             val limits = mutableListOf<Pair<Long, Int>>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         limits.add(start.elapsedNow().inWholeMilliseconds to it)
                         if (limits.size == 1) listOf(1, 2) else emptyList()
@@ -189,11 +197,15 @@ class PollerTest {
                 )
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(10.milliseconds)
-            repeat(30) { poller.trigger() }
+            if (signalAtCapacity) poller.trigger()
             testScheduler.advanceTimeBy(191.milliseconds)
+            repeat(10) {
+                poller.trigger()
+                testScheduler.advanceTimeBy(10.milliseconds)
+            }
             poller.stop()
             job.join()
-            limits shouldBe listOf(0L to 2, 200L to 1)
+            limits shouldBe listOf(0L to 2, 300L to 1)
             start.elapsedNow().inWholeMilliseconds shouldBe 400L
         }
 
@@ -214,7 +226,7 @@ class PollerTest {
                             else -> delay(300.milliseconds)
                         }
                     }
-                val poller = Poller(work, AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 2))
+                val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 2))
                 val job = launch { poller.run() }
                 testScheduler.advanceTimeBy(120.milliseconds)
                 poller.stop()
@@ -230,7 +242,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             val requests = mutableListOf<Pair<Long, Int>>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         requests.add(start.elapsedNow().inWholeMilliseconds to it)
                         when (requests.size) {
@@ -257,7 +269,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             val times = mutableListOf<Long>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         times.add(start.elapsedNow().inWholeMilliseconds)
                         when (times.size) {
@@ -282,7 +294,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             val times = mutableListOf<Long>()
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         times.add(start.elapsedNow().inWholeMilliseconds)
                         error("failure")
@@ -331,7 +343,7 @@ class PollerTest {
             var active = 0
             var calls = 0
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         calls++
                         claimed.await()
@@ -375,7 +387,7 @@ class PollerTest {
                     if (item == 1) delay(1500.milliseconds)
                     processed.add(item)
                 }
-            val poller = Poller(work, AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 1))
+            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 1))
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(1001.milliseconds)
             poller.stop()
@@ -406,7 +418,7 @@ class PollerTest {
                     }
                     release.await()
                 }
-            val poller = Poller(work, AdaptivePollerProperties(maxConcurrency = 3))
+            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 3))
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(101.milliseconds)
             started.size shouldBe 2
@@ -430,7 +442,7 @@ class PollerTest {
                     processed.add(item)
                 }
             val settings = AdaptivePollerProperties(maxConcurrency = 1, minWakeInterval = Duration.ofMillis(25))
-            val poller = Poller(work, settings)
+            val poller = createPoller(work, settings)
             val job = launch { poller.run() }
             testScheduler.runCurrent()
             claims shouldBe 2
@@ -454,7 +466,7 @@ class PollerTest {
                 handler({
                     if (++claims == 1) listOf(1) else error("claim failed")
                 }) { delay(1500.milliseconds) }
-            val poller = Poller(work, defaults)
+            val poller = createPoller(work, defaults)
             val job = launch { poller.run() }
             testScheduler.advanceTimeBy(1200.milliseconds)
             poller.trigger()
@@ -474,7 +486,7 @@ class PollerTest {
             coEvery { handler.process(1) } throws cause
             coEvery { handler.onProcessFailure(1, cause) } throws IllegalStateException("failure callback")
             coEvery { handler.onProcessSuccess(2) } throws IllegalStateException("success callback")
-            val poller = Poller(handler, defaults)
+            val poller = createPoller(handler, defaults)
             val job = launch { poller.run() }
             testScheduler.runCurrent()
             poller.stop()
@@ -498,7 +510,7 @@ class PollerTest {
             val handler = mockk<PollingHandler<Int>>()
             coEvery { handler.claim(2) } returns listOf(1, 2)
             coEvery { handler.process(any()) } coAnswers { awaitCancellation() }
-            val poller = Poller(handler, AdaptivePollerProperties(maxConcurrency = 2))
+            val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 2))
             val job = launch { poller.run() }
             testScheduler.runCurrent()
             poller.inFlight shouldBe 2
@@ -519,7 +531,7 @@ class PollerTest {
                 suspendCoroutine { processing = it }
                 processingReturned = true
             }
-            val poller = Poller(handler, AdaptivePollerProperties(maxConcurrency = 1))
+            val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 1))
             val job = launch { poller.run() }
             testScheduler.runCurrent()
 
@@ -541,7 +553,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             var calls = 0
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         calls++
                         listOf(1, 2)
@@ -563,7 +575,7 @@ class PollerTest {
             val start = testScheduler.timeSource.markNow()
             var calls = 0
             val poller =
-                Poller(
+                createPoller(
                     handler({
                         calls++
                         error("unavailable")
@@ -580,7 +592,7 @@ class PollerTest {
     @Test
     fun `VM errors escape the claim loop`() =
         runTest {
-            val poller = Poller(handler({ throw InternalError() }), defaults)
+            val poller = createPoller(handler({ throw InternalError() }), defaults)
             shouldThrow<InternalError> { poller.run() }
         }
 
@@ -652,9 +664,9 @@ class PollerTest {
                 "refill-max-wait" to { defaults.copy(refillMaxWait = overflow) },
                 "min-wake-interval" to { defaults.copy(minWakeInterval = overflow) },
                 "poll-interval" to { defaults.copy(pollInterval = overflow) },
-                "initial-interval" to { backoff.copy(initialInterval = overflow).create() },
-                "max-interval" to { backoff.copy(maxInterval = overflow).create() },
-                "increment" to { linear.copy(increment = overflow).create() },
+                "backoff.initial-interval" to { backoff.copy(initialInterval = overflow).create() },
+                "backoff.max-interval" to { backoff.copy(maxInterval = overflow).create() },
+                "backoff.increment" to { linear.copy(increment = overflow).create() },
             )
         invalid.forEach { (name, create) ->
             shouldThrow<IllegalArgumentException> { create() }.message shouldBe "$name must fit in milliseconds"

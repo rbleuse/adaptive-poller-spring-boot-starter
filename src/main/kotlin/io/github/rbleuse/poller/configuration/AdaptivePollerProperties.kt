@@ -15,7 +15,7 @@ import java.time.Duration
  * @property refillThreshold number of free slots that makes a refill eligible immediately. Must be between one and
  * [maxConcurrency] inclusive.
  * @property refillMaxWait maximum time to wait for [refillThreshold] once at least one slot is free.
- * Zero lets a refill proceed as soon as capacity is available.
+ * The wait applies even when a notification is pending. Zero lets a refill proceed as soon as capacity is available.
  * @property pollInterval delay after a partial batch and fallback when a backoff policy fails, stops, or yields a
  * nonpositive delay. Must be at least one millisecond.
  * @property minWakeInterval initial part of an empty or partial wait during which notifications are grouped.
@@ -49,6 +49,10 @@ data class AdaptivePollerProperties(
         require(refillThreshold in 1..maxConcurrency) { "refill-threshold must be in 1..max-concurrency" }
     }
 
+    internal fun createIdleBackoff(): BackOff = idleBackoff.create("$PREFIX.idle-backoff")
+
+    internal fun createErrorBackoff(): BackOff = errorBackoff.create("$PREFIX.error-backoff")
+
     /** Determines how consecutive delays change within a backoff sequence. */
     enum class Strategy {
         /** Uses [Backoff.initialInterval] as a constant delay. */
@@ -78,12 +82,14 @@ data class AdaptivePollerProperties(
         val increment: Duration = Duration.ofSeconds(1),
         val multiplier: Double = 2.0,
     ) {
-        internal fun create(): BackOff {
-            val initial = initialInterval.checkedMillis("initial-interval")
+        internal fun create(propertyPath: String = "backoff"): BackOff {
+            val initial = initialInterval.checkedMillis("$propertyPath.initial-interval")
 
             fun maxMillis(): Long {
-                val max = maxInterval.checkedMillis("max-interval")
-                require(max >= initial) { "max-interval must be >= initial-interval" }
+                val max = maxInterval.checkedMillis("$propertyPath.max-interval")
+                require(max >= initial) {
+                    "$propertyPath.max-interval (${max}ms) must be >= $propertyPath.initial-interval (${initial}ms)"
+                }
                 return max
             }
 
@@ -94,7 +100,7 @@ data class AdaptivePollerProperties(
 
                 Strategy.EXPONENTIAL -> {
                     val ceiling = maxMillis().toBigDecimal()
-                    require(multiplier.isFinite() && multiplier >= 1) { "multiplier must be finite and >= 1" }
+                    require(multiplier.isFinite() && multiplier >= 1) { "$propertyPath.multiplier must be finite and >= 1" }
                     val factor = multiplier.toBigDecimal()
                     BackOff {
                         var next = initial.toBigDecimal()
@@ -110,7 +116,7 @@ data class AdaptivePollerProperties(
 
                 Strategy.LINEAR -> {
                     val max = maxMillis()
-                    val step = increment.checkedMillis("increment")
+                    val step = increment.checkedMillis("$propertyPath.increment")
                     BackOff {
                         var next = initial
                         BackOffExecution {

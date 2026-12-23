@@ -2,6 +2,7 @@ package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
+import io.github.rbleuse.poller.status.PollingStatus
 import io.github.rbleuse.poller.trigger.PollingTrigger
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
@@ -59,6 +60,32 @@ class StarterIntegrationTest {
         override suspend fun claim(limit: Int): List<Int> = emptyList()
 
         override suspend fun process(item: Int) = Unit
+    }
+
+    class DirectTriggerHandler(
+        val trigger: PollingTrigger,
+    ) : PollingHandler<Int> by IdleHandler()
+
+    class TriggerService(
+        val trigger: PollingTrigger,
+    )
+
+    class IndirectTriggerHandler(
+        val service: TriggerService,
+    ) : PollingHandler<Int> by IdleHandler()
+
+    @Test
+    fun `a handler can inject the trigger directly`() {
+        context { register(DirectTriggerHandler::class.java) }.use { ctx ->
+            ctx.getBean(DirectTriggerHandler::class.java).trigger shouldBe ctx.getBean(PollingTrigger::class.java)
+        }
+    }
+
+    @Test
+    fun `a handler can inject a service that needs the trigger`() {
+        context { register(IndirectTriggerHandler::class.java, TriggerService::class.java) }.use { ctx ->
+            ctx.getBean(IndirectTriggerHandler::class.java).service.trigger shouldBe ctx.getBean(PollingTrigger::class.java)
+        }
     }
 
     class KotlinConsumer(
@@ -156,6 +183,7 @@ class StarterIntegrationTest {
             register(IdleHandler::class.java)
         }.use {
             it.getBeansOfType(PollingTrigger::class.java).size shouldBe 1
+            it.getBean(PollingStatus::class.java).failure shouldBe null
         }
     }
 
@@ -197,6 +225,7 @@ class StarterIntegrationTest {
     @Test
     fun `closing the context cancels an outstanding claim after the graceful phase`() {
         val handler = SuspendedClaimHandler()
+        lateinit var poller: AdaptivePoller
         context {
             registerBean("handler", SuspendedClaimHandler::class.java, Supplier { handler })
             registerBean(
@@ -205,9 +234,29 @@ class StarterIntegrationTest {
                 Supplier { DefaultLifecycleProcessor().apply { setTimeoutPerShutdownPhase(0L) } },
             )
         }.use {
+            poller = it.getBean(AdaptivePoller::class.java)
             handler.started.await(5, TimeUnit.SECONDS) shouldBe true
         }
         handler.cancelled.await(5, TimeUnit.SECONDS) shouldBe true
+        val stopped = CountDownLatch(1)
+        poller.stop { stopped.countDown() }
+        stopped.await(5, TimeUnit.SECONDS) shouldBe true
+        poller.failure shouldBe null
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["idle-backoff", "error-backoff"])
+    fun `an initial interval above the maximum identifies the invalid backoff`(policy: String) {
+        val error =
+            shouldThrow<BeansException> {
+                context(
+                    "adaptive-poller.$policy.type=exponential",
+                    "adaptive-poller.$policy.initial-interval=30s",
+                ) { register(IdleHandler::class.java) }
+            }
+        val message = error.mostSpecificCause.message!!
+        message shouldContain "adaptive-poller.$policy.max-interval (10000ms)"
+        message shouldContain "adaptive-poller.$policy.initial-interval (30000ms)"
     }
 
     @Test

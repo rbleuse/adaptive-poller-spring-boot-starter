@@ -2,7 +2,9 @@ package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
+import io.github.rbleuse.poller.status.PollingStatus
 import io.github.rbleuse.poller.trigger.PollingTrigger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -21,18 +23,19 @@ import org.springframework.util.backoff.BackOff
  * Claims are serialized and sized to the available capacity. Each item occupies one slot through
  * its completion callback. Use [PollingTrigger] to signal new work.
  *
- * @param handler reserves, processes, and acknowledges items
+ * @param resolveHandler supplies the handler once the polling lifecycle starts
  * @param properties concurrency and timing settings for this poller
  * @param idleBackoff delay policy after empty claims
  * @param errorBackoff delay policy after failed claims
  */
 internal class AdaptivePoller(
-    private val handler: PollingHandler<*>,
+    private val resolveHandler: () -> PollingHandler<*>,
     private val properties: AdaptivePollerProperties,
     private val idleBackoff: BackOff,
     private val errorBackoff: BackOff,
 ) : SmartLifecycle,
     DisposableBean,
+    PollingStatus,
     PollingTrigger {
     companion object {
         private val logger = LogFactory.getLog(AdaptivePoller::class.java)
@@ -47,6 +50,10 @@ internal class AdaptivePoller(
     private var poller: Poller<*>? = null
     private var job: Job? = null
 
+    @Volatile
+    override var failure: Throwable? = null
+        private set
+
     /** Number of occupied processing slots, including items in a completion callback. */
     internal val inFlight: Int get() = poller?.inFlight ?: 0
 
@@ -59,14 +66,27 @@ internal class AdaptivePoller(
     @Synchronized
     override fun isRunning() = job?.isCompleted == false
 
-    /** Starts a new polling loop with fresh state when the previous job is absent or complete. */
+    /**
+     * Starts a new polling loop with fresh state when the previous job is absent or complete.
+     *
+     * @throws IllegalArgumentException if handler resolution finds anything other than one handler
+     */
     @Synchronized
     override fun start() {
         if (isRunning) return
-        val next = Poller(handler, properties, idleBackoff, errorBackoff)
+        val next = Poller(resolveHandler(), properties, idleBackoff, errorBackoff)
         val context = Dispatchers.IO.limitedParallelism(properties.maxConcurrency) + pollingContext
+        failure = null
         poller = next
-        job = CoroutineScope(context).launch { next.run() }
+        job =
+            CoroutineScope(context).launch {
+                try {
+                    next.run()
+                } catch (cause: Throwable) {
+                    if (cause !is CancellationException) failure = cause
+                    throw cause
+                }
+            }
     }
 
     @Synchronized

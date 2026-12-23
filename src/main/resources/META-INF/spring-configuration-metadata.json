@@ -40,7 +40,7 @@
     {
       "name": "adaptive-poller.refill-max-wait",
       "type": "java.time.Duration",
-      "description": "Maximum wait for more slots once one is free.",
+      "description": "Maximum wait for more slots once one is free, including when a notification is pending.",
       "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
       "defaultValue": "100ms"
     },
