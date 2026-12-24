@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -394,6 +395,32 @@ class PollerTest {
             job.join()
             requests shouldBe listOf(0L to 3, 1000L to 2)
             processed shouldBe listOf(2, 1)
+            poller.inFlight shouldBe 0
+        }
+
+    @Test
+    fun `forced cancellation stops batch submission while slots are still free`() =
+        runTest {
+            val visited = mutableListOf<Int>()
+            val processed = mutableListOf<Int>()
+            lateinit var job: Job
+            val batch =
+                object : AbstractList<Int>() {
+                    override val size = 4
+
+                    override fun get(index: Int): Int {
+                        visited.add(index)
+                        if (index == 1) job.cancel()
+                        return index
+                    }
+                }
+            val poller = createPoller(handler({ batch }) { processed.add(it) }, defaults)
+            job = launch { poller.run() }
+            job.join()
+
+            job.isCancelled shouldBe true
+            visited shouldBe listOf(0, 1)
+            processed.isEmpty() shouldBe true
             poller.inFlight shouldBe 0
         }
 

@@ -115,6 +115,7 @@ internal class Poller<T : Any>(
         logContext: MDCContext,
     ) {
         for (item in items) {
+            currentCoroutineContext().ensureActive()
             if (state.value.free == 0) state.first { it.free > 0 }
             state.update { it.copy(free = it.free - 1) }
             val worker = launch(logContext) { process(item) }
