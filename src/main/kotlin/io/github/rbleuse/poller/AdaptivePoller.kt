@@ -4,7 +4,6 @@ import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.github.rbleuse.poller.status.PollingStatus
 import io.github.rbleuse.poller.trigger.PollingTrigger
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -17,26 +16,40 @@ import org.springframework.beans.factory.DisposableBean
 import org.springframework.context.SmartLifecycle
 import org.springframework.util.backoff.BackOff
 
+/** Handlers can inject either interface without depending on the Spring lifecycle bean. */
+internal class PollerControl :
+    PollingTrigger,
+    PollingStatus {
+    @Volatile
+    var current: Poller<*>? = null
+
+    override val failure: Throwable? get() = current?.failure
+
+    override fun trigger() {
+        current?.trigger()
+    }
+}
+
 /**
  * Spring lifecycle bean that polls a work source and processes items concurrently.
  *
  * Claims are serialized and sized to the available capacity. Each item occupies one slot through
  * its completion callback. Use [PollingTrigger] to signal new work.
  *
- * @param resolveHandler supplies the handler once the polling lifecycle starts
+ * @param resolveHandler supplies the single local handler for each new run
+ * @param control exposes the current run to the trigger and status interfaces
  * @param properties concurrency and timing settings for this poller
  * @param idleBackoff delay policy after empty claims
  * @param errorBackoff delay policy after failed claims
  */
 internal class AdaptivePoller(
     private val resolveHandler: () -> PollingHandler<*>,
+    private val control: PollerControl,
     private val properties: AdaptivePollerProperties,
     private val idleBackoff: BackOff,
     private val errorBackoff: BackOff,
 ) : SmartLifecycle,
-    DisposableBean,
-    PollingStatus,
-    PollingTrigger {
+    DisposableBean {
     companion object {
         private val logger = LogFactory.getLog(AdaptivePoller::class.java)
         private val pollingContext =
@@ -46,52 +59,28 @@ internal class AdaptivePoller(
                 }
     }
 
-    @Volatile
-    private var poller: Poller<*>? = null
     private var job: Job? = null
 
-    @Volatile
-    override var failure: Throwable? = null
-        private set
-
     /** Number of occupied processing slots, including items in a completion callback. */
-    internal val inFlight: Int get() = poller?.inFlight ?: 0
-
-    /** Signals the current polling loop to check for work as described by [PollingTrigger.trigger]. */
-    override fun trigger() {
-        poller?.trigger()
-    }
+    internal val inFlight: Int get() = control.current?.inFlight ?: 0
 
     /** Returns whether the polling job is active or still draining work after a stop request. */
     @Synchronized
     override fun isRunning() = job?.isCompleted == false
 
-    /**
-     * Starts a new polling loop with fresh state when the previous job is absent or complete.
-     *
-     * @throws IllegalArgumentException if handler resolution finds anything other than one handler
-     */
+    /** Starts a fresh run once the previous job has completed. */
     @Synchronized
     override fun start() {
         if (isRunning) return
         val next = Poller(resolveHandler(), properties, idleBackoff, errorBackoff)
         val context = Dispatchers.IO.limitedParallelism(properties.maxConcurrency) + pollingContext
-        failure = null
-        poller = next
-        job =
-            CoroutineScope(context).launch {
-                try {
-                    next.run()
-                } catch (cause: Throwable) {
-                    if (cause !is CancellationException) failure = cause
-                    throw cause
-                }
-            }
+        control.current = next
+        job = CoroutineScope(context).launch { next.run() }
     }
 
     @Synchronized
     private fun requestStop(): Job? {
-        poller?.stop()
+        control.current?.stop()
         return job
     }
 

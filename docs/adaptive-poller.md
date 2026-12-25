@@ -2,7 +2,7 @@
 
 ## 1. Startup
 
-[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates a poller when the starter is enabled and at least one Kotlin `PollingHandler` is registered. At `start()`, the poller resolves and requires a single handler before launching the loop. This lets the handler or its dependencies inject `PollingTrigger`. The first `start()` and any `start()` after job completion create a fresh loop with all slots free and both backoff sequences reset.
+[AdaptivePollerAutoConfiguration](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerAutoConfiguration.kt) creates one poller per enabled context with exactly one local `PollingHandler`. A child context that only inherits a handler does not create another poller. The handler can inject `PollingTrigger` and `PollingStatus` through a separate `PollerControl` bean. The starter registers the handler as a lifecycle dependency and resolves it by name on each new run. A prototype handler gets a fresh instance on restart. Each run starts with all slots free and both backoff sequences reset.
 
 ```mermaid
 ---
@@ -20,32 +20,32 @@ config:
 ---
 flowchart TB
     config{"adaptive-poller.enabled<br/>true or unset?"}:::control
-    handlers{"PollingHandler beans?"}:::control
+    handlers{"Local PollingHandler beans?"}:::control
     skip("Skip auto-configuration"):::base
     fail("Fail startup"):::failure
-    create("⚙ <b>adaptivePoller()</b><br/>Keep the handler provider, bound settings<br/>and the two named backoff policies"):::base
+    create("⚙ <b>adaptivePoller()</b><br/>Register the local handler dependency<br/>and connect the control and settings"):::base
     metrics{"Micrometer present and<br/>a registry selected by ifUnique?"}:::control
     gauge("Register adaptive.poller.in.flight<br/>after singleton initialization"):::base
-    resolve{"<b>start()</b><br/>Exactly one handler?"}:::control
-    start("▶ Create a fresh Poller and launch run()"):::base
+    ready("Start the lifecycle handler, if applicable"):::base
+    start("▶ Resolve the handler, create a fresh Poller<br/>and launch run()"):::base
 
     config -->|"Yes"| handlers
     config -->|"No"| skip
     handlers -->|"None"| skip
-    handlers -->|"At least one"| create
+    handlers -->|"Multiple"| fail
+    handlers -->|"One"| create
     create --> metrics
     metrics -->|"Yes"| gauge
-    metrics -->|"No"| resolve
-    gauge --> resolve
-    resolve -->|"Yes"| start
-    resolve -->|"No"| fail
+    metrics -->|"No"| ready
+    gauge --> ready
+    ready --> start
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-Named beans `adaptivePollerIdleBackOff` and `adaptivePollerErrorBackOff` each replace the corresponding policy built from properties. The poller calls the suspending `claim()`, `process()` and completion callbacks on the Kotlin handler.
+Named beans `adaptivePollerIdleBackOff` and `adaptivePollerErrorBackOff` each replace the corresponding policy built from properties in the same context. The poller calls the suspending `claim()`, `process()` and completion callbacks on the Kotlin handler.
 
 ## 2. Claim and refill
 
@@ -76,6 +76,7 @@ flowchart TB
     dispatch("⚙ Reset idle backoff<br/><b>dispatch(items)</b><br/>Wait for a slot before launching each worker"):::work
     partial("⏱ <b>pause(poll-interval)</b>"):::wait
     retry("Log the failure and wait<br/>for the next error delay"):::failure
+    fatal("Publish the first fatal error<br/>Cancel the run and its workers"):::failure
 
     slots --> snapshot
     snapshot -->|"Stopped"| drain
@@ -89,6 +90,7 @@ flowchart TB
     dispatch -->|"Recoverable failure"| retry
     empty & partial -->|"Timeout, eligible signal or stop()"| slots
     retry -->|"Timeout or stop()"| slots
+    claim & dispatch & empty & retry -.->|"VM or linkage error"| fatal
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -99,11 +101,11 @@ flowchart TB
 
 By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A signal stays pending through the refill wait. Setting `refill-max-wait` to zero skips the window.
 
-`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. Cancellation of the polling job and a `VirtualMachineError` from the claim or dispatch path propagate out of the loop.
+`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it. The poller publishes the failure before it waits for cancelled workers to finish.
 
 ## 3. Local notifications
 
-The application calls [PollingTrigger.trigger()](../src/main/kotlin/io/github/rbleuse/poller/trigger/PollingTrigger.kt) when new work becomes visible. `AdaptivePoller` implements this interface and forwards the signal to the current `Poller` when one exists. If visibility depends on a transaction, the application calls it after commit.
+The application calls [PollingTrigger.trigger()](../src/main/kotlin/io/github/rbleuse/poller/trigger/PollingTrigger.kt) when new work becomes visible. `PollerControl` implements this interface and forwards the signal to the current `Poller` when one exists. If visibility depends on a transaction, the application calls it after commit.
 
 ```mermaid
 ---
@@ -117,7 +119,7 @@ config:
 ---
 sequenceDiagram
     participant A as Application
-    participant T as AdaptivePoller (PollingTrigger)
+    participant T as PollerControl (PollingTrigger)
     participant P as Poller
     participant H as PollingHandler
 
@@ -152,7 +154,9 @@ Signals coalesce until the next request snapshot. A signal arriving after that s
 
 ## 4. Processing and callbacks
 
-Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. Within the same [supervisorScope](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt), sibling workers can keep processing while one fails.
+Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. The [polling scope](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt) owns every worker. Workers handle recoverable errors locally, so other workers continue. A fatal error in processing or a callback cancels the polling scope and its other workers.
+
+The worker runs `process` and each callback in separate `coroutineScope` blocks. It waits for the children of `process` before choosing the callback. A recoverable child failure during processing leads to `onProcessFailure`. A recoverable child failure in a callback is logged and the slot is released. Neither stops future claims. Work launched in an unrelated scope is outside these guarantees.
 
 ```mermaid
 ---
@@ -174,16 +178,18 @@ flowchart TB
     success("<b>onProcessSuccess(item)</b>"):::work
     failure("<b>onProcessFailure(item, cause)</b>"):::failure
     log("Log callback failure"):::failure
+    fatal("Publish the first fatal error<br/>Cancel the run and its workers"):::failure
     release("<b>invokeOnCompletion</b><br/>Release the slot"):::control
 
     take --> processItem
     take -.->|"Cancelled before the worker starts"| release
-    processItem -->|"Returned normally and worker active"| success
+    processItem -->|"Processing and children completed successfully"| success
     processItem -->|"Recoverable failure and worker active"| failure
-    processItem -.->|"Worker cancelled or VM error"| release
+    processItem & success & failure -.->|"Cancelled"| release
+    processItem & success & failure -.->|"VM or linkage error"| fatal
+    fatal --> release
     success & failure -->|"Callback completes"| release
     success & failure -->|"Recoverable callback failure"| log
-    success & failure -.->|"Worker cancelled or VM error"| release
     log --> release
 
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -237,6 +243,8 @@ If a custom policy returns a nonpositive delay, including `STOP`, or throws a re
 
 [AdaptivePoller.stop(callback)](../src/main/kotlin/io/github/rbleuse/poller/AdaptivePoller.kt) wakes the loop and runs the callback when the job finishes. A claim admitted before the stop request can finish and its entire result is processed under the same capacity limit.
 
+The poller uses the default `SmartLifecycle` phase (`Int.MAX_VALUE`). Give lifecycle handlers and clients that need to stay open through callbacks a lower phase, such as `0`. Spring starts lower phases first and waits for higher phases to finish stopping before moving to lower phases, up to the phase timeout. Beans in the same phase can stop concurrently.
+
 ```mermaid
 ---
 config:
@@ -253,6 +261,7 @@ sequenceDiagram
     participant P as Poller
     participant W as Workers
     participant J as Polling job
+    participant H as Handler (lower phase)
 
     S->>A: stop(callback)
     alt No polling job
@@ -266,18 +275,19 @@ sequenceDiagram
             Note over P: Let the claim finish if it is still in progress.
             P->>W: Submit remaining items from the batch as slots open
         end
-        Note over P,W: ⏱ supervisorScope waits for workers and their callbacks.
+        Note over P,W: ⏱ coroutineScope waits for workers and their callbacks.
         opt Workers still active
             W-->>P: Worker completions release slots
         end
         P-->>J: run() returns after draining
         J-->>S: Run the registered callback
     end
+    S->>H: Stop the handler after the poller phase
 ```
 
-A callback registered after the job has already completed runs immediately. `stop()` without a callback blocks until the job completes. If Spring's shutdown phase times out and the job is still draining, `destroy()` requests cancellation. The [lifecycle unit test](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) covers draining through the callback and restarting with fresh state. The [starter integration tests](../src/test/kotlin/io/github/rbleuse/poller/StarterIntegrationTest.kt) cover cancellation when the Spring context closes.
+A callback registered after the job has already completed runs immediately. `stop()` without a callback blocks until the job completes. If the shutdown phase times out, Spring can move on to stopping lower phases. During bean destruction, `destroy()` requests cancellation before Spring destroys the handler. This does not interrupt blocking I/O. Use bounded client timeouts and recoverable reservations. The [lifecycle unit test](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) covers draining through the callback and restarting with fresh state. The [starter integration tests](../src/test/kotlin/io/github/rbleuse/poller/StarterIntegrationTest.kt) cover cancellation when the Spring context closes.
 
-[PollingStatus.failure](../src/main/kotlin/io/github/rbleuse/poller/status/PollingStatus.kt) exposes the cause of an unrecoverable loop failure until a new run starts. Applications can monitor this state separately from the processing gauge.
+[PollingStatus.failure](../src/main/kotlin/io/github/rbleuse/poller/status/PollingStatus.kt) exposes the first fatal cause reported by the run. The loop and workers can report errors while other workers are still cancelling. An error that surfaces only when the polling scope exits is recorded at that point. Starting a fresh run clears the status. Graceful shutdown and forced cancellation alone leave it clear.
 
 In this example, all 100 slots are occupied at `stop()` and the batch has already been dispatched. Workers and their callbacks finish by 19 s, within the illustrated 30 s shutdown phase.
 

@@ -1,16 +1,20 @@
 package io.github.rbleuse.poller.configuration
 
 import io.github.rbleuse.poller.AdaptivePoller
+import io.github.rbleuse.poller.PollerControl
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.beans.factory.annotation.Qualifier
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory
+import org.springframework.beans.factory.support.AbstractBeanDefinition
 import org.springframework.boot.autoconfigure.AutoConfiguration
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
+import org.springframework.boot.autoconfigure.condition.SearchStrategy
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
@@ -27,7 +31,7 @@ import org.springframework.util.backoff.BackOff
     name = ["enabled"],
     matchIfMissing = true,
 )
-@ConditionalOnBean(PollingHandler::class)
+@ConditionalOnBean(PollingHandler::class, search = SearchStrategy.CURRENT)
 @EnableConfigurationProperties(AdaptivePollerProperties::class)
 @Import(AdaptivePollerAutoConfiguration.MetricsConfiguration::class)
 class AdaptivePollerAutoConfiguration {
@@ -45,7 +49,7 @@ class AdaptivePollerAutoConfiguration {
      * @return the configured idle backoff
      */
     @Bean(defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [IDLE_BACKOFF_BEAN_NAME])
+    @ConditionalOnMissingBean(name = [IDLE_BACKOFF_BEAN_NAME], search = SearchStrategy.CURRENT)
     fun adaptivePollerIdleBackOff(properties: AdaptivePollerProperties): BackOff = properties.createIdleBackoff()
 
     /**
@@ -56,37 +60,38 @@ class AdaptivePollerAutoConfiguration {
      * @return the configured error backoff
      */
     @Bean(defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [ERROR_BACKOFF_BEAN_NAME])
+    @ConditionalOnMissingBean(name = [ERROR_BACKOFF_BEAN_NAME], search = SearchStrategy.CURRENT)
     fun adaptivePollerErrorBackOff(properties: AdaptivePollerProperties): BackOff = properties.createErrorBackoff()
 
-    /**
-     * Creates the poller. [AdaptivePoller.start] resolves the handler and requires exactly one candidate.
-     *
-     * @param handlers provider of Kotlin suspending handlers
-     * @param properties settings for polling and processing
-     * @param idleBackoff delay policy after empty claims
-     * @param errorBackoff delay policy after failed claims
-     * @return the lifecycle-managed poller
-     */
+    @Bean
+    internal fun adaptivePollerControl() = PollerControl()
+
+    /** Look up names locally so resolving a handler cannot instantiate a lazy handler in a parent. */
     @Bean(ADAPTIVE_POLLER_BEAN_NAME)
     internal fun adaptivePoller(
-        handlers: ObjectProvider<PollingHandler<*>>,
+        beanFactory: ConfigurableListableBeanFactory,
+        control: PollerControl,
         properties: AdaptivePollerProperties,
         @Qualifier(IDLE_BACKOFF_BEAN_NAME) idleBackoff: BackOff,
         @Qualifier(ERROR_BACKOFF_BEAN_NAME) errorBackoff: BackOff,
-    ): AdaptivePoller =
-        AdaptivePoller(
-            resolveHandler = {
-                val candidates = handlers.toList()
-                require(candidates.size == 1) {
-                    "Declare exactly one PollingHandler, found ${candidates.size}"
-                }
-                candidates.single()
-            },
+    ): AdaptivePoller {
+        val names =
+            beanFactory.getBeanNamesForType(PollingHandler::class.java).filter { name ->
+                if (!beanFactory.containsBeanDefinition(name)) return@filter true
+                val definition = beanFactory.getMergedBeanDefinition(name)
+                definition.isAutowireCandidate && (definition !is AbstractBeanDefinition || definition.isDefaultCandidate)
+            }
+        require(names.size == 1) { "Declare exactly one PollingHandler, found ${names.size}" }
+        val name = names.single()
+        beanFactory.registerDependentBean(name, ADAPTIVE_POLLER_BEAN_NAME)
+        return AdaptivePoller(
+            resolveHandler = { beanFactory.getBean(name, PollingHandler::class.java) },
+            control = control,
             properties = properties,
             idleBackoff = idleBackoff,
             errorBackoff = errorBackoff,
         )
+    }
 
     /** Configures the poller's metrics when Micrometer is on the classpath. */
     @ConditionalOnClass(MeterRegistry::class)

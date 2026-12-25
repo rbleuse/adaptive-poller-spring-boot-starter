@@ -1,6 +1,6 @@
 # Adaptive Poller Spring Boot Starter
 
-Adaptive Poller runs one background poller per Spring Boot application context. It reserves work up to the available capacity, processes items concurrently, and backs off when the source is empty or a claim fails.
+Adaptive Poller runs one background poller per Spring Boot application context that declares a local handler. It reserves work up to the available capacity, processes items concurrently, and backs off when the source is empty or a claim fails.
 
 **Kotlin only.** The starter supports Kotlin applications and requires a Kotlin `PollingHandler`. The handler API uses suspending functions for claiming, processing, and acknowledging work.
 
@@ -51,7 +51,9 @@ class TaskHandler : PollingHandler<String> {
 }
 ```
 
-Start your Spring Boot application. The poller prints `Processing one` and `Processing two` in either order. With no handler, Spring skips poller creation. Multiple handlers cause startup to fail.
+Start your Spring Boot application. The poller prints `Processing one` and `Processing two` in either order. With no local handler, Spring skips poller creation. Multiple local handlers cause startup to fail, even if one is marked `@Primary`.
+
+In a Spring context hierarchy, a child that inherits a handler does not start a second poller for it. A child that declares its own handler gets its own poller and backoff policies.
 
 ## Notify the poller
 
@@ -69,7 +71,7 @@ class WorkNotifications(private val trigger: PollingTrigger?) {
 }
 ```
 
-Use nullable injection as above when the poller can be disabled or no handler is registered. A handler can also inject the trigger directly or through another bean.
+Use nullable injection as above when the poller can be disabled or no handler is registered. A handler can inject `PollingTrigger` and `PollingStatus` directly or through another bean. Both interfaces are available before the poller starts.
 
 Signals are local to the application context. Multiple signals coalesce into one pending claim. A signal received during a claim requests a follow-up. If the poller must wait for capacity, the signal stays pending until the next claim. The refill threshold and maximum wait still apply, so a busy poller can group free slots into a single claim. Error backoff still runs to its deadline unless the poller stops.
 
@@ -95,7 +97,7 @@ Both backoff policies accept `type` values `fixed`, `linear`, and `exponential`.
 
 Durations used by the poller must be at least `1ms` and fit in a signed 64-bit millisecond count. `refill-max-wait` and `min-wake-interval` also accept `0ms`. Positive durations shorter than `1ms` are invalid. Longer durations are truncated to whole milliseconds.
 
-Override either policy with a named Spring `BackOff` bean. Each policy without an override uses its own properties.
+Override either policy with a named Spring `BackOff` bean in the same context. Each policy without an override uses its own properties.
 
 ```kotlin
 import org.springframework.context.annotation.Bean
@@ -122,18 +124,21 @@ Each claim gets a UUID in the SLF4J MDC under `pollId`. The poller and the handl
 ## Processing and shutdown
 
 - `claim(limit)` calls are serialized. Return a stable list of at most `limit` non-null items. If the handler returns extra items, the poller submits the whole batch within the concurrency limit before claiming again.
+- Each handler call waits for its child coroutines. A recoverable error in `process` or one of its children calls `onProcessFailure` for that item. Other workers and future claims continue. Keep work attached to the current coroutine context so the poller can track its outcome.
 - `onProcessSuccess(item)` and `onProcessFailure(item, cause)` default to no-ops. Processing and callbacks can overlap other items and the next claim. Each item holds a slot through its callback. The poller calls the callback for the processing outcome and logs recoverable callback failures. Your application handles item retries and reconciliation, including when an acknowledgment fails. Schedule retries with a delay if a failed item would otherwise be immediately eligible for another claim.
 - Each instance has its own concurrency limit. In a shared work source, reserve items atomically, persist their outcomes, and make processing idempotent. Leases or another recovery mechanism can recover work after crashes, failed acknowledgments, and forced cancellation.
 - Configure I/O timeouts in the client used by the handler. A stuck claim prevents any further claims, and stuck processing or callbacks can occupy all slots.
 - On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits, and drains any admitted claim and its items and callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction starts before the drain finishes, the poller cancels outstanding coroutines. Processing that returns after cancellation skips its callback.
+- If your handler or a resource it needs implements `SmartLifecycle`, give it a lower phase than the poller (`Int.MAX_VALUE`), for example `override fun getPhase() = 0`. Spring waits for the poller's phase to drain before stopping lower phases. Beans in the same phase can stop concurrently.
+- A `VirtualMachineError` or `LinkageError` during a claim, dispatch, processing, callback or backoff ends the run and cancels outstanding work. The poller skips retries and fallback delays for these errors. Recoverable failures still follow the normal callback and backoff rules.
 
-If Micrometer is present and Spring can select a `MeterRegistry`, the `adaptive.poller.in.flight` gauge reports occupied slots, including callbacks.
+If Micrometer is present and Spring can select a `MeterRegistry`, the `adaptive.poller.in.flight` gauge reports occupied slots, including callbacks. Use a separate registry per poller if several contexts run their own pollers. The gauge has no context tag.
 
-Inject `io.github.rbleuse.poller.status.PollingStatus` to observe a failure that ended the local polling loop. Its `failure` property contains the cause until a fresh run starts. Graceful shutdown and forced cancellation leave the status clear on a healthy run. Applications can use this status in their own health checks. Use nullable injection if the poller is optional.
+Inject `io.github.rbleuse.poller.status.PollingStatus` to observe a failure that ended the local polling loop. Its `failure` property exposes the first fatal cause reported by the run. Errors caught by the loop or a worker are visible while other workers are still cancelling. Starting a fresh run clears the status. Graceful shutdown and forced cancellation leave it clear on a healthy run. Applications can use this status in their own health checks. Use nullable injection if the poller is optional.
 
 ## Development
 
-Use JDK 25 to build the starter and install JDK 17 for the runtime tests. The included Gradle wrapper runs the test suite on both JDKs as part of the build.
+Use JDK 25 to build the starter and install JDK 17 for the runtime tests. Run `./gradlew check` to run tests on both JDKs, lint Kotlin and verify at least 80% coverage. Pull requests run the same checks. To build the JAR as well, run the full build.
 
 ```sh
 ./gradlew clean build

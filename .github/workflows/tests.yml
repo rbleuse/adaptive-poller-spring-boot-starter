@@ -24,8 +24,8 @@ jobs:
             25.0.5
           cache: gradle
 
-      - name: Run tests on Java 25 and 17
-        run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 test testJava17
+      - name: Check lint, coverage and tests on Java 25 and 17
+        run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 check
 
   dependency-submission:
     needs: test

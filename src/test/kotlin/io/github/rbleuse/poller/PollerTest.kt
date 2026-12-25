@@ -9,6 +9,7 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -24,6 +25,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import org.springframework.util.backoff.BackOff
 import org.springframework.util.backoff.FixedBackOff
 import java.time.Duration
 import kotlin.coroutines.Continuation
@@ -438,8 +440,8 @@ class PollerTest {
                 }) { item ->
                     started.add(item)
                     if (item == 1) {
-                        // All three workers are queued on the test dispatcher.
-                        val worker = currentCoroutineContext().job
+                        // The process call has its own scope inside the worker.
+                        val worker = currentCoroutineContext().job.parent!!
                         val siblings = worker.parent!!.children
                         siblings.first { it !== worker }.cancel()
                     }
@@ -511,7 +513,7 @@ class PollerTest {
             val cause = IllegalStateException("failed")
             coEvery { handler.claim(any()) } returns listOf(1, 2, 3)
             coEvery { handler.process(1) } throws cause
-            coEvery { handler.onProcessFailure(1, cause) } throws IllegalStateException("failure callback")
+            coEvery { handler.onProcessFailure(1, any()) } throws IllegalStateException("failure callback")
             coEvery { handler.onProcessSuccess(2) } throws IllegalStateException("success callback")
             val poller = createPoller(handler, defaults)
             val job = launch { poller.run() }
@@ -519,7 +521,8 @@ class PollerTest {
             poller.stop()
             job.join()
             coVerify(exactly = 1) {
-                handler.onProcessFailure(1, cause)
+                // Coroutine stack trace recovery can copy the exception and keep the original as its cause.
+                handler.onProcessFailure(1, match { it === cause || it.cause === cause })
                 handler.onProcessSuccess(2)
                 handler.onProcessSuccess(3)
             }
@@ -528,6 +531,56 @@ class PollerTest {
                 handler.onProcessFailure(2, any())
             }
             coVerify(exactly = 3) { handler.process(any()) }
+            poller.inFlight shouldBe 0
+        }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["process", "success", "failure"])
+    fun `a recoverable child failure stays local and the next claim succeeds`(stage: String) =
+        runTest {
+            val error = IllegalStateException(stage)
+            val successes = mutableListOf<Int>()
+            val failures = mutableListOf<Pair<Int, Throwable>>()
+            var claims = 0
+            lateinit var poller: Poller<Int>
+
+            suspend fun failInChild() {
+                // Return before the child runs, so an early success callback would be observable.
+                CoroutineScope(currentCoroutineContext()).launch { throw error }
+            }
+
+            val work =
+                object : PollingHandler<Int> {
+                    override suspend fun claim(limit: Int): List<Int> {
+                        if (++claims == 2) poller.stop()
+                        return listOf(claims)
+                    }
+
+                    override suspend fun process(item: Int) {
+                        if (item == 1 && stage == "process") failInChild()
+                        if (item == 1 && stage == "failure") throw error
+                    }
+
+                    override suspend fun onProcessSuccess(item: Int) {
+                        successes.add(item)
+                        if (item == 1 && stage == "success") failInChild()
+                    }
+
+                    override suspend fun onProcessFailure(
+                        item: Int,
+                        cause: Throwable,
+                    ) {
+                        failures.add(item to cause)
+                        if (stage == "failure") failInChild()
+                    }
+                }
+            poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 1))
+            poller.run()
+
+            successes shouldBe if (stage == "success") listOf(1, 2) else listOf(2)
+            failures shouldBe if (stage == "success") emptyList() else listOf(1 to error)
+            claims shouldBe 2
+            poller.failure shouldBe null
             poller.inFlight shouldBe 0
         }
 
@@ -621,6 +674,88 @@ class PollerTest {
         runTest {
             val poller = createPoller(handler({ throw InternalError() }), defaults)
             shouldThrow<InternalError> { poller.run() }
+        }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["claim", "idle", "error", "process", "success", "failure"])
+    fun `linkage errors terminate polling without retrying`(stage: String) =
+        runTest {
+            val fatal = NoSuchMethodError(stage)
+            var claims = 0
+            val handler =
+                object : PollingHandler<Int> {
+                    override suspend fun claim(limit: Int): List<Int> {
+                        if (++claims > 1) throw InternalError("unexpected retry")
+                        return when (stage) {
+                            "claim" -> throw fatal
+                            "idle" -> emptyList()
+                            "error" -> error("claim failed")
+                            else -> listOf(1)
+                        }
+                    }
+
+                    override suspend fun process(item: Int) {
+                        if (stage == "process") throw fatal
+                        if (stage == "failure") error("processing failed")
+                    }
+
+                    override suspend fun onProcessSuccess(item: Int) {
+                        if (stage == "success") throw fatal
+                    }
+
+                    override suspend fun onProcessFailure(
+                        item: Int,
+                        cause: Throwable,
+                    ) {
+                        if (stage == "failure") throw fatal
+                    }
+                }
+            val broken = BackOff { throw fatal }
+            val properties = AdaptivePollerProperties(maxConcurrency = 1)
+            val poller =
+                Poller(
+                    handler,
+                    properties,
+                    if (stage == "idle") broken else properties.createIdleBackoff(),
+                    if (stage == "error") broken else properties.createErrorBackoff(),
+                )
+            shouldThrow<NoSuchMethodError> { poller.run() } shouldBe fatal
+            claims shouldBe 1
+            poller.failure shouldBe fatal
+            poller.inFlight shouldBe 0
+        }
+
+    @Test
+    fun `a fatal error from a worker child is reported`() =
+        runTest {
+            val cause = NoSuchMethodError("worker child failed")
+            val work =
+                handler({ listOf(1) }) {
+                    CoroutineScope(currentCoroutineContext()).launch { throw cause }.join()
+                }
+            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 1))
+
+            shouldThrow<NoSuchMethodError> { poller.run() } shouldBe cause
+            poller.failure shouldBe cause
+        }
+
+    @Test
+    fun `a worker VM error cancels siblings and prevents another claim`() =
+        runTest {
+            var calls = 0
+            val cause = InternalError("worker failed")
+            val work =
+                handler({
+                    if (++calls > 1) throw InternalError("unexpected retry")
+                    listOf(1, 2)
+                }) {
+                    if (it == 1) awaitCancellation()
+                    throw cause
+                }
+            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1))
+            shouldThrow<InternalError> { poller.run() } shouldBe cause
+            calls shouldBe 1
+            poller.inFlight shouldBe 0
         }
 
     @Test
