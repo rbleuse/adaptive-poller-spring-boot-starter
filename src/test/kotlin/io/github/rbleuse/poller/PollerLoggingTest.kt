@@ -39,7 +39,7 @@ class PollerLoggingTest {
 
             try {
                 val secondBatchStarted = CompletableDeferred<Unit>()
-                val properties = AdaptivePollerProperties(maxConcurrency = 101, refillThreshold = 100)
+                val properties = AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1)
                 lateinit var poller: Poller<Int>
                 var claims = 0
                 val handler =
@@ -47,16 +47,18 @@ class PollerLoggingTest {
                         override suspend fun claim(limit: Int): List<Int> {
                             val batch = ++claims
                             withContext(Dispatchers.IO) { logger.info("claim {}", batch) }
-                            if (batch == 2) poller.stop()
-                            val first = (batch - 1) * 100 + 1
-                            return (first until first + minOf(limit, 100)).toList()
+                            if (batch == 1) return listOf(1, 2)
+                            poller.stop()
+                            return listOf(3)
                         }
 
                         override suspend fun process(item: Int) {
                             if (item == 1) secondBatchStarted.await()
                             logger.info("process {}", item)
-                            if (item == 101) secondBatchStarted.complete(Unit)
-                            if (item == 200) error("test processing failure")
+                            if (item == 3) {
+                                secondBatchStarted.complete(Unit)
+                                error("test processing failure")
+                            }
                         }
 
                         override suspend fun onProcessSuccess(item: Int) {
@@ -80,18 +82,20 @@ class PollerLoggingTest {
                 UUID.fromString(firstId.removePrefix("pollId="))
                 UUID.fromString(secondId.removePrefix("pollId="))
                 (firstId == secondId) shouldBe false
-                (lines.indexOf("$secondId process 101") < lines.indexOf("$firstId process 1")) shouldBe true
+                (lines.indexOf("$secondId process 3") < lines.indexOf("$firstId process 1")) shouldBe true
                 val expected =
                     listOf(
                         "$firstId claim 1",
-                        "$secondId claim 2",
+                        "$firstId process 1",
+                        "$firstId success 1",
                         "$firstId onProcessSuccess failed after successful processing",
-                        "$secondId failure 200",
+                        "$firstId process 2",
+                        "$firstId success 2",
+                        "$secondId claim 2",
+                        "$secondId process 3",
+                        "$secondId failure 3",
                         "pollId=- outside polling",
-                    ) +
-                        (1..100).flatMap { listOf("$firstId process $it", "$firstId success $it") } +
-                        (101..199).flatMap { listOf("$secondId process $it", "$secondId success $it") } +
-                        "$secondId process 200"
+                    )
                 lines.sorted() shouldBe expected.sorted()
             } finally {
                 packageLogger.detachAppender(appender)

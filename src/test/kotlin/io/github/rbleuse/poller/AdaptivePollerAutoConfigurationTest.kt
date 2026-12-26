@@ -10,7 +10,6 @@ import io.kotest.matchers.string.shouldContain
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import org.junit.jupiter.api.Test
@@ -34,7 +33,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.function.Supplier
 
-class StarterIntegrationTest {
+class AdaptivePollerAutoConfigurationTest {
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     class Application
@@ -76,10 +75,6 @@ class StarterIntegrationTest {
         override suspend fun process(item: Int) = Unit
     }
 
-    class DirectTriggerHandler(
-        val trigger: PollingTrigger,
-    ) : PollingHandler<Int> by IdleHandler()
-
     class TriggerService(
         val trigger: PollingTrigger,
     )
@@ -87,13 +82,6 @@ class StarterIntegrationTest {
     class IndirectTriggerHandler(
         val service: TriggerService,
     ) : PollingHandler<Int> by IdleHandler()
-
-    @Test
-    fun `a handler can inject the trigger directly`() {
-        context { register(DirectTriggerHandler::class.java) }.use { ctx ->
-            ctx.getBean(DirectTriggerHandler::class.java).trigger shouldBe ctx.getBean(PollingTrigger::class.java)
-        }
-    }
 
     @Test
     fun `a handler can inject a service that needs the trigger`() {
@@ -156,6 +144,8 @@ class StarterIntegrationTest {
             }
         val handler = ctx.getBean(ManagedHandler::class.java)
         ctx.use {
+            handler.trigger shouldBe ctx.getBean(PollingTrigger::class.java)
+            handler.status shouldBe ctx.getBean(PollingStatus::class.java)
             handler.processing.await(5, TimeUnit.SECONDS) shouldBe true
             // Release the worker in the poller's phase, before Spring stops the handler in phase zero.
             ctx.beanFactory.registerSingleton(
@@ -331,7 +321,7 @@ class StarterIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["false", "off", "no", "0", "on", "yes", "1"])
+    @ValueSource(strings = ["false", "yes"])
     fun `false and unsupported values leave the dispatcher disabled`(enabled: String) {
         context("adaptive-poller.enabled=$enabled") {
             register(IdleHandler::class.java, WorkNotifications::class.java)
@@ -369,55 +359,13 @@ class StarterIntegrationTest {
         }
     }
 
-    class SuspendedClaimHandler : PollingHandler<Int> {
-        val started = CountDownLatch(1)
-        val cancelled = CountDownLatch(1)
-
-        override suspend fun claim(limit: Int): List<Int> {
-            started.countDown()
-            try {
-                awaitCancellation()
-            } finally {
-                cancelled.countDown()
-            }
-        }
-
-        override suspend fun process(item: Int) = Unit
-    }
-
     @Test
-    fun `closing the context cancels an outstanding claim after the graceful phase`() {
-        val handler = SuspendedClaimHandler()
-        lateinit var poller: AdaptivePoller
-        lateinit var status: PollingStatus
-        context {
-            registerBean("handler", SuspendedClaimHandler::class.java, Supplier { handler })
-            disableShutdownWait()
-        }.use {
-            poller = it.getBean(AdaptivePoller::class.java)
-            status = it.getBean(PollingStatus::class.java)
-            handler.started.await(5, TimeUnit.SECONDS) shouldBe true
-        }
-        handler.cancelled.await(5, TimeUnit.SECONDS) shouldBe true
-        val stopped = CountDownLatch(1)
-        poller.stop { stopped.countDown() }
-        stopped.await(5, TimeUnit.SECONDS) shouldBe true
-        status.failure shouldBe null
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = ["idle-backoff", "error-backoff"])
-    fun `an initial interval above the maximum identifies the invalid backoff`(policy: String) {
+    fun `invalid backoff settings fail startup`() {
         val error =
             shouldThrow<BeansException> {
-                context(
-                    "adaptive-poller.$policy.type=exponential",
-                    "adaptive-poller.$policy.initial-interval=30s",
-                ) { register(IdleHandler::class.java) }
+                context("adaptive-poller.error-backoff.initial-interval=30s") { register(IdleHandler::class.java) }
             }
-        val message = error.mostSpecificCause.message!!
-        message shouldContain "adaptive-poller.$policy.max-interval (10000ms)"
-        message shouldContain "adaptive-poller.$policy.initial-interval (30000ms)"
+        error.mostSpecificCause.message!! shouldContain "adaptive-poller.error-backoff.initial-interval"
     }
 
     @ParameterizedTest

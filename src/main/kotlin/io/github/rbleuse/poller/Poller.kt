@@ -34,8 +34,8 @@ internal class Poller<T : Any>(
             if (this is VirtualMachineError || this is LinkageError) throw this
         }
 
-        private suspend fun checkActive(failure: Throwable) {
-            failure.rethrowIfFatal()
+        private suspend fun checkActive(failure: Throwable?) {
+            failure?.rethrowIfFatal()
             currentCoroutineContext().ensureActive()
         }
     }
@@ -148,25 +148,22 @@ internal class Poller<T : Any>(
 
     private suspend fun process(item: T) {
         // Wait for each handler call's children and catch their failures inside this worker.
-        try {
-            coroutineScope { handler.process(item) }
-        } catch (failure: Throwable) {
-            checkActive(failure)
-            try {
-                coroutineScope { handler.onProcessFailure(item, failure) }
-            } catch (callback: Throwable) {
-                checkActive(callback)
-                logger.error("onProcessFailure failed", callback)
-            }
-            return
-        }
+        val failure = runCatching { coroutineScope { handler.process(item) } }.exceptionOrNull()
+        checkActive(failure)
 
-        currentCoroutineContext().ensureActive()
         try {
-            coroutineScope { handler.onProcessSuccess(item) }
+            coroutineScope {
+                if (failure == null) {
+                    handler.onProcessSuccess(item)
+                } else {
+                    handler.onProcessFailure(item, failure)
+                }
+            }
         } catch (callback: Throwable) {
             checkActive(callback)
-            logger.error("onProcessSuccess failed after successful processing", callback)
+            val message =
+                if (failure == null) "onProcessSuccess failed after successful processing" else "onProcessFailure failed"
+            logger.error(message, callback)
         }
     }
 

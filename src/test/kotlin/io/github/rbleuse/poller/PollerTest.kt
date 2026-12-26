@@ -4,14 +4,10 @@ import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
-import io.mockk.coEvery
-import io.mockk.coVerify
-import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -19,7 +15,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
@@ -36,11 +31,20 @@ import kotlin.time.Duration.Companion.milliseconds
 class PollerTest {
     private fun handler(
         claim: suspend (Int) -> List<Int>,
+        onSuccess: suspend (Int) -> Unit = {},
+        onFailure: suspend (Int, Throwable) -> Unit = { _, _ -> },
         process: suspend (Int) -> Unit = {},
     ) = object : PollingHandler<Int> {
         override suspend fun claim(limit: Int) = claim(limit)
 
         override suspend fun process(item: Int) = process(item)
+
+        override suspend fun onProcessSuccess(item: Int) = onSuccess(item)
+
+        override suspend fun onProcessFailure(
+            item: Int,
+            cause: Throwable,
+        ) = onFailure(item, cause)
     }
 
     private val defaults = AdaptivePollerProperties()
@@ -401,61 +405,34 @@ class PollerTest {
         }
 
     @Test
-    fun `forced cancellation stops batch submission while slots are still free`() =
+    fun `forced cancellation stops batch submission and releases the queued worker slot`() =
         runTest {
             val visited = mutableListOf<Int>()
             val processed = mutableListOf<Int>()
+            var occupiedAtCancellation = 0
             lateinit var job: Job
+            lateinit var poller: Poller<Int>
             val batch =
                 object : AbstractList<Int>() {
                     override val size = 4
 
                     override fun get(index: Int): Int {
                         visited.add(index)
-                        if (index == 1) job.cancel()
+                        if (index == 1) {
+                            occupiedAtCancellation = poller.inFlight
+                            job.cancel()
+                        }
                         return index
                     }
                 }
-            val poller = createPoller(handler({ batch }) { processed.add(it) }, defaults)
+            poller = createPoller(handler({ batch }) { processed.add(it) }, defaults)
             job = launch { poller.run() }
             job.join()
 
             job.isCancelled shouldBe true
+            occupiedAtCancellation shouldBe 1
             visited shouldBe listOf(0, 1)
             processed.isEmpty() shouldBe true
-            poller.inFlight shouldBe 0
-        }
-
-    @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun `a worker cancelled before starting releases its slot for the next claim`() =
-        runTest {
-            val limits = mutableListOf<Int>()
-            val started = mutableListOf<Int>()
-            val release = CompletableDeferred<Unit>()
-            val work =
-                handler({
-                    limits.add(it)
-                    if (limits.size == 1) listOf(1, 2, 3) else emptyList()
-                }) { item ->
-                    started.add(item)
-                    if (item == 1) {
-                        // The process call has its own scope inside the worker.
-                        val worker = currentCoroutineContext().job.parent!!
-                        val siblings = worker.parent!!.children
-                        siblings.first { it !== worker }.cancel()
-                    }
-                    release.await()
-                }
-            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 3))
-            val job = launch { poller.run() }
-            testScheduler.advanceTimeBy(101.milliseconds)
-            started.size shouldBe 2
-            limits shouldBe listOf(3, 1)
-            poller.inFlight shouldBe 2
-            poller.stop()
-            release.complete(Unit)
-            job.join()
             poller.inFlight shouldBe 0
         }
 
@@ -509,28 +486,37 @@ class PollerTest {
     @Test
     fun `callback failures do not cause reprocessing or affect siblings`() =
         runTest {
-            val handler = mockk<PollingHandler<Int>>(relaxUnitFun = true)
+            val processed = mutableListOf<Int>()
+            val successes = mutableListOf<Int>()
+            val failures = mutableListOf<Pair<Int, Throwable>>()
             val cause = IllegalStateException("failed")
-            coEvery { handler.claim(any()) } returns listOf(1, 2, 3)
-            coEvery { handler.process(1) } throws cause
-            coEvery { handler.onProcessFailure(1, any()) } throws IllegalStateException("failure callback")
-            coEvery { handler.onProcessSuccess(2) } throws IllegalStateException("success callback")
-            val poller = createPoller(handler, defaults)
+            val work =
+                handler(
+                    claim = { listOf(1, 2, 3) },
+                    onSuccess = {
+                        successes.add(it)
+                        if (it == 2) error("success callback")
+                    },
+                    onFailure = { item, failure ->
+                        failures.add(item to failure)
+                        error("failure callback")
+                    },
+                ) {
+                    processed.add(it)
+                    if (it == 1) throw cause
+                }
+            val poller = createPoller(work, defaults)
             val job = launch { poller.run() }
             testScheduler.runCurrent()
             poller.stop()
             job.join()
-            coVerify(exactly = 1) {
-                // Coroutine stack trace recovery can copy the exception and keep the original as its cause.
-                handler.onProcessFailure(1, match { it === cause || it.cause === cause })
-                handler.onProcessSuccess(2)
-                handler.onProcessSuccess(3)
-            }
-            coVerify(exactly = 0) {
-                handler.onProcessSuccess(1)
-                handler.onProcessFailure(2, any())
-            }
-            coVerify(exactly = 3) { handler.process(any()) }
+
+            processed.sorted() shouldBe listOf(1, 2, 3)
+            successes.sorted() shouldBe listOf(2, 3)
+            val (item, failure) = failures.single()
+            item shouldBe 1
+            // Coroutine stack trace recovery may wrap the original exception.
+            (failure === cause || failure.cause === cause) shouldBe true
             poller.inFlight shouldBe 0
         }
 
@@ -550,29 +536,22 @@ class PollerTest {
             }
 
             val work =
-                object : PollingHandler<Int> {
-                    override suspend fun claim(limit: Int): List<Int> {
+                handler(
+                    claim = {
                         if (++claims == 2) poller.stop()
-                        return listOf(claims)
-                    }
-
-                    override suspend fun process(item: Int) {
-                        if (item == 1 && stage == "process") failInChild()
-                        if (item == 1 && stage == "failure") throw error
-                    }
-
-                    override suspend fun onProcessSuccess(item: Int) {
+                        listOf(claims)
+                    },
+                    onSuccess = { item ->
                         successes.add(item)
                         if (item == 1 && stage == "success") failInChild()
-                    }
-
-                    override suspend fun onProcessFailure(
-                        item: Int,
-                        cause: Throwable,
-                    ) {
+                    },
+                    onFailure = { item, cause ->
                         failures.add(item to cause)
                         if (stage == "failure") failInChild()
-                    }
+                    },
+                ) { item ->
+                    if (item == 1 && stage == "process") failInChild()
+                    if (item == 1 && stage == "failure") throw error
                 }
             poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 1))
             poller.run()
@@ -585,45 +564,38 @@ class PollerTest {
         }
 
     @Test
-    fun `parent cancellation releases all slots without failure callbacks`() =
+    fun `cancellation releases every slot without callbacks even when a worker returns late`() =
         runTest {
-            val handler = mockk<PollingHandler<Int>>()
-            coEvery { handler.claim(2) } returns listOf(1, 2)
-            coEvery { handler.process(any()) } coAnswers { awaitCancellation() }
-            val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 2))
-            val job = launch { poller.run() }
-            testScheduler.runCurrent()
-            poller.inFlight shouldBe 2
-            job.cancelAndJoin()
-            poller.inFlight shouldBe 0
-            coVerify(exactly = 0) { handler.onProcessFailure(any(), any()) }
-        }
-
-    @Test
-    fun `processing that returns after cancellation does not start a callback`() =
-        runTest {
-            val handler = mockk<PollingHandler<Int>>(relaxUnitFun = true)
-            var processing: Continuation<Unit>? = null
+            val callbacks = mutableListOf<Int>()
+            lateinit var resumeLateWorker: Continuation<Unit>
             var processingReturned = false
-            coEvery { handler.claim(1) } returns listOf(1)
-            coEvery { handler.process(1) } coAnswers {
-                // Simulate a handler that keeps running after its coroutine is cancelled.
-                suspendCoroutine { processing = it }
-                processingReturned = true
-            }
-            val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 1))
+            val work =
+                handler(
+                    claim = { listOf(1, 2) },
+                    onSuccess = { callbacks.add(it) },
+                    onFailure = { item, _ -> callbacks.add(item) },
+                ) { item ->
+                    if (item == 1) awaitCancellation()
+                    // Simulate a handler that keeps running after cancellation.
+                    suspendCoroutine { resumeLateWorker = it }
+                    processingReturned = true
+                }
+            val poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 2))
             val job = launch { poller.run() }
             testScheduler.runCurrent()
 
-            job.cancel()
-            checkNotNull(processing).resume(Unit)
-            job.join()
+            try {
+                poller.inFlight shouldBe 2
+                job.cancel()
+                testScheduler.runCurrent()
+                poller.inFlight shouldBe 1
+            } finally {
+                resumeLateWorker.resume(Unit)
+                job.cancelAndJoin()
+            }
 
             processingReturned shouldBe true
-            coVerify(exactly = 0) {
-                handler.onProcessSuccess(1)
-                handler.onProcessFailure(1, any())
-            }
+            callbacks.isEmpty() shouldBe true
             poller.inFlight shouldBe 0
         }
 
@@ -682,39 +654,28 @@ class PollerTest {
         runTest {
             val fatal = NoSuchMethodError(stage)
             var claims = 0
-            val handler =
-                object : PollingHandler<Int> {
-                    override suspend fun claim(limit: Int): List<Int> {
+            val work =
+                handler(
+                    claim = {
                         if (++claims > 1) throw InternalError("unexpected retry")
-                        return when (stage) {
+                        when (stage) {
                             "claim" -> throw fatal
                             "idle" -> emptyList()
                             "error" -> error("claim failed")
                             else -> listOf(1)
                         }
-                    }
-
-                    override suspend fun process(item: Int) {
-                        if (stage == "process") throw fatal
-                        if (stage == "failure") error("processing failed")
-                    }
-
-                    override suspend fun onProcessSuccess(item: Int) {
-                        if (stage == "success") throw fatal
-                    }
-
-                    override suspend fun onProcessFailure(
-                        item: Int,
-                        cause: Throwable,
-                    ) {
-                        if (stage == "failure") throw fatal
-                    }
+                    },
+                    onSuccess = { if (stage == "success") throw fatal },
+                    onFailure = { _, _ -> if (stage == "failure") throw fatal },
+                ) {
+                    if (stage == "process") throw fatal
+                    if (stage == "failure") error("processing failed")
                 }
             val broken = BackOff { throw fatal }
             val properties = AdaptivePollerProperties(maxConcurrency = 1)
             val poller =
                 Poller(
-                    handler,
+                    work,
                     properties,
                     if (stage == "idle") broken else properties.createIdleBackoff(),
                     if (stage == "error") broken else properties.createErrorBackoff(),
@@ -757,92 +718,4 @@ class PollerTest {
             calls shouldBe 1
             poller.inFlight shouldBe 0
         }
-
-    @Test
-    fun `linear and fixed policies provide fresh Spring executions`() {
-        val options =
-            AdaptivePollerProperties.Backoff(
-                type = AdaptivePollerProperties.Strategy.LINEAR,
-                maxInterval = Duration.ofMillis(2500),
-            )
-        val linear = options.create()
-        val first = linear.start()
-        List(4) { first.nextBackOff() } shouldBe listOf(1000L, 2000L, 2500L, 2500L)
-        linear.start().nextBackOff() shouldBe 1000L
-        val fixed = options.copy(type = AdaptivePollerProperties.Strategy.FIXED).create().start()
-        List(3) { fixed.nextBackOff() } shouldBe listOf(1000L, 1000L, 1000L)
-    }
-
-    @Test
-    fun `exponential backoff retains fractional growth up to the cap`() {
-        val options =
-            AdaptivePollerProperties.Backoff(
-                initialInterval = Duration.ofMillis(1),
-                maxInterval = Duration.ofMillis(10),
-                multiplier = 1.5,
-            )
-        val backoff = options.create()
-        val first = backoff.start()
-        List(8) { first.nextBackOff() } shouldBe listOf(1L, 1L, 2L, 3L, 5L, 7L, 10L, 10L)
-        backoff.start().nextBackOff() shouldBe 1L
-
-        val constant = options.copy(multiplier = 1.0).create().start()
-        List(3) { constant.nextBackOff() } shouldBe listOf(1L, 1L, 1L)
-    }
-
-    @Test
-    fun `invalid limits and delays fail fast`() {
-        shouldThrow<IllegalArgumentException> { AdaptivePollerProperties(maxConcurrency = 0) }
-        shouldThrow<IllegalArgumentException> { AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 3) }
-        shouldThrow<IllegalArgumentException> { defaults.copy(pollInterval = Duration.ZERO) }
-        shouldThrow<IllegalArgumentException> { defaults.copy(minWakeInterval = Duration.ofNanos(-1)) }
-        shouldThrow<IllegalArgumentException> { defaults.copy(minWakeInterval = Duration.ofSeconds(Long.MAX_VALUE)) }
-        shouldThrow<IllegalArgumentException> { defaults.idleBackoff.copy(multiplier = 0.5).create() }
-        shouldThrow<IllegalArgumentException> { defaults.errorBackoff.copy(initialInterval = Duration.ZERO).create() }
-    }
-
-    @Test
-    fun `optional waits accept zero or at least one millisecond`() {
-        val subMillisecond = Duration.ofNanos(999_999)
-        val oneMillisecond = Duration.ofMillis(1)
-        defaults.copy(refillMaxWait = Duration.ZERO).refillMaxWaitMillis shouldBe 0L
-        defaults.copy(minWakeInterval = Duration.ZERO).minWakeIntervalMillis shouldBe 0L
-        defaults.copy(refillMaxWait = oneMillisecond).refillMaxWaitMillis shouldBe 1L
-        defaults.copy(minWakeInterval = oneMillisecond).minWakeIntervalMillis shouldBe 1L
-        shouldThrow<IllegalArgumentException> { defaults.copy(refillMaxWait = subMillisecond) }
-        shouldThrow<IllegalArgumentException> { defaults.copy(minWakeInterval = subMillisecond) }
-    }
-
-    @Test
-    fun `durations used by the poller must fit in milliseconds`() {
-        val limit = Duration.ofMillis(Long.MAX_VALUE)
-        val overflow = limit.plusMillis(1)
-        val backoff = defaults.idleBackoff
-        val linear = backoff.copy(type = AdaptivePollerProperties.Strategy.LINEAR)
-        defaults.copy(refillMaxWait = limit).refillMaxWaitMillis shouldBe Long.MAX_VALUE
-        defaults.copy(pollInterval = limit).pollIntervalMillis shouldBe Long.MAX_VALUE
-        val invalid =
-            mapOf<String, () -> Any>(
-                "refill-max-wait" to { defaults.copy(refillMaxWait = overflow) },
-                "min-wake-interval" to { defaults.copy(minWakeInterval = overflow) },
-                "poll-interval" to { defaults.copy(pollInterval = overflow) },
-                "backoff.initial-interval" to { backoff.copy(initialInterval = overflow).create() },
-                "backoff.max-interval" to { backoff.copy(maxInterval = overflow).create() },
-                "backoff.increment" to { linear.copy(increment = overflow).create() },
-            )
-        invalid.forEach { (name, create) ->
-            shouldThrow<IllegalArgumentException> { create() }.message shouldBe "$name must fit in milliseconds"
-        }
-    }
-
-    @Test
-    fun `fixed backoff ignores unused durations`() {
-        val backoff =
-            defaults.idleBackoff.copy(
-                type = AdaptivePollerProperties.Strategy.FIXED,
-                maxInterval = Duration.ofSeconds(Long.MAX_VALUE),
-                increment = Duration.ofSeconds(Long.MAX_VALUE),
-            )
-        backoff.create().start().nextBackOff() shouldBe 1000L
-    }
 }

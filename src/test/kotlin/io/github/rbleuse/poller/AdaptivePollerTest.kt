@@ -20,7 +20,7 @@ class AdaptivePollerTest {
 
     private fun createPoller(
         handler: PollingHandler<Int>,
-        properties: AdaptivePollerProperties,
+        properties: AdaptivePollerProperties = AdaptivePollerProperties(),
     ) = AdaptivePoller({ handler }, control, properties, properties.createIdleBackoff(), properties.createErrorBackoff())
 
     @ParameterizedTest
@@ -64,6 +64,33 @@ class AdaptivePollerTest {
             finish.complete(Unit)
             poller.destroy()
         }
+    }
+
+    @Test
+    fun `destroy cancels a suspended claim without reporting a failure`() {
+        val started = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val handler =
+            object : PollingHandler<Int> {
+                override suspend fun claim(limit: Int): List<Int> {
+                    started.countDown()
+                    awaitCancellation()
+                }
+
+                override suspend fun process(item: Int) = Unit
+            }
+        val poller = createPoller(handler)
+        try {
+            poller.start()
+            started.await(5, TimeUnit.SECONDS) shouldBe true
+            poller.stop { stopped.countDown() }
+        } finally {
+            poller.destroy()
+        }
+
+        stopped.await(5, TimeUnit.SECONDS) shouldBe true
+        poller.isRunning shouldBe false
+        control.failure shouldBe null
     }
 
     @Test
@@ -122,8 +149,7 @@ class AdaptivePollerTest {
 
                 override suspend fun process(item: Int) = Unit
             }
-        val properties = AdaptivePollerProperties()
-        val poller = createPoller(handler, properties)
+        val poller = createPoller(handler)
 
         try {
             poller.start()
