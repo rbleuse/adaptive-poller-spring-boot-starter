@@ -2,19 +2,16 @@ package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
-import io.github.rbleuse.poller.status.PollingStatus
 import io.github.rbleuse.poller.trigger.PollingTrigger
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
+import org.slf4j.MDC
 import org.springframework.beans.BeansException
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration
@@ -25,15 +22,150 @@ import org.springframework.context.SmartLifecycle
 import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.context.annotation.Configuration
 import org.springframework.context.support.DefaultLifecycleProcessor
+import org.springframework.core.task.SimpleAsyncTaskExecutor
+import org.springframework.core.task.TaskDecorator
+import org.springframework.scheduling.annotation.Async
+import org.springframework.scheduling.annotation.EnableAsync
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import org.springframework.util.backoff.BackOff
 import org.springframework.util.backoff.BackOffExecution
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Supplier
 
 class AdaptivePollerAutoConfigurationTest {
+    @EnableAsync
+    class AsyncConfiguration
+
+    open class AsyncService {
+        @Async
+        open fun thread(): CompletableFuture<Thread> = CompletableFuture.completedFuture(Thread.currentThread())
+    }
+
+    private fun isVirtual(thread: Thread) =
+        Runtime.version().feature() >= 21 && Thread::class.java.getMethod("isVirtual").invoke(thread) == true
+
+    @ParameterizedTest
+    @CsvSource("false,false", "false,true", "true,false", "true,true")
+    fun `Boot threading, application async and decorators coexist during shutdown in claim`(
+        virtual: Boolean,
+        propagate: Boolean,
+    ) {
+        val expectedVirtual = virtual && Runtime.version().feature() >= 21
+        val claim = CompletableFuture<Thread>()
+        val release = CountDownLatch(1)
+        val workerThreads = LinkedBlockingQueue<Thread>()
+        val restored = LinkedBlockingQueue<String>()
+        val processed = CountDownLatch(2)
+        val acknowledgements = LinkedBlockingQueue<String>()
+        val decorator =
+            TaskDecorator { task ->
+                Runnable {
+                    MDC.put("batch", "outer")
+                    try {
+                        task.run()
+                        restored.add(MDC.get("batch") ?: "missing")
+                    } finally {
+                        MDC.clear()
+                    }
+                }
+            }
+        val handler =
+            object : PollingHandler<Int> {
+                override fun claim(limit: Int): List<Int> {
+                    claim.complete(Thread.currentThread())
+                    MDC.put("batch", "claimed")
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return listOf(1, 2)
+                }
+
+                override fun process(item: Int) {
+                    workerThreads.add(Thread.currentThread())
+                    processed.countDown()
+                    check(processed.await(5, TimeUnit.SECONDS))
+                }
+
+                override fun onProcessSuccess(item: Int) {
+                    acknowledgements.add(MDC.get("batch"))
+                }
+            }
+        context(
+            "adaptive-poller.max-concurrency=2",
+            "spring.threads.virtual.enabled=$virtual",
+            "spring.task.execution.propagate-context=$propagate",
+            "spring.task.execution.simple.concurrency-limit=1",
+            "spring.task.execution.pool.core-size=1",
+            "spring.task.execution.pool.max-size=1",
+        ) {
+            register(AsyncConfiguration::class.java, AsyncService::class.java)
+            registerBean("handler", PollingHandler::class.java, Supplier { handler })
+            registerBean("customDecorator", TaskDecorator::class.java, Supplier { decorator })
+        }.use { ctx ->
+            // Spring stops the poller before this dependency in the same phase.
+            ctx.beanFactory.registerSingleton(
+                "releaseClaim",
+                object : SmartLifecycle {
+                    override fun start() = Unit
+
+                    override fun isRunning() = true
+
+                    override fun stop() = release.countDown()
+                },
+            )
+            ctx.beanFactory.registerDependentBean("releaseClaim", "adaptivePoller")
+            for (name in listOf("applicationTaskExecutor", "adaptivePollerCoordinatorExecutor", "adaptivePollerWorkerExecutor")) {
+                val bean = ctx.getBean(name)
+                (bean is SimpleAsyncTaskExecutor) shouldBe expectedVirtual
+                (bean is ThreadPoolTaskExecutor) shouldBe !expectedVirtual
+            }
+            val application = ctx.getBean(AsyncService::class.java).thread().get(5, TimeUnit.SECONDS)
+            application.name.startsWith("task-") shouldBe true
+            isVirtual(application) shouldBe expectedVirtual
+            isVirtual(claim.get(5, TimeUnit.SECONDS)) shouldBe expectedVirtual
+        }
+        workerThreads.size shouldBe 2
+        workerThreads.all { isVirtual(it) == expectedVirtual } shouldBe true
+        acknowledgements.toList() shouldBe List(2) { "claimed" }
+        List(4) { restored.poll(5, TimeUnit.SECONDS) } shouldBe List(4) { "outer" }
+    }
+
+    @Test
+    fun `both dedicated executors can be replaced by name`() {
+        val calls = LinkedBlockingQueue<String>()
+        val first = AtomicBoolean(true)
+        val handler =
+            object : PollingHandler<Int> {
+                override fun claim(limit: Int): List<Int> {
+                    if (!first.getAndSet(false)) return emptyList()
+                    calls.add(Thread.currentThread().name.substringBefore(" @coroutine"))
+                    return listOf(1)
+                }
+
+                override fun process(item: Int) {
+                    calls.add(Thread.currentThread().name.substringBefore(" @coroutine"))
+                }
+            }
+        context {
+            registerBean("handler", PollingHandler::class.java, Supplier { handler })
+            for (name in listOf("Coordinator", "Worker")) {
+                registerBean(
+                    "adaptivePoller${name}Executor",
+                    java.util.concurrent.ExecutorService::class.java,
+                    Supplier { Executors.newSingleThreadExecutor { task -> Thread(task, name) } },
+                )
+            }
+        }.use { ctx ->
+            calls.poll(5, TimeUnit.SECONDS) shouldBe "Coordinator"
+            calls.poll(5, TimeUnit.SECONDS) shouldBe "Worker"
+            ctx.getBean(AdaptivePoller::class.java).stop()
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     class Application
@@ -70,9 +202,9 @@ class AdaptivePollerAutoConfigurationTest {
     }
 
     class IdleHandler : PollingHandler<Int> {
-        override suspend fun claim(limit: Int): List<Int> = emptyList()
+        override fun claim(limit: Int): List<Int> = emptyList()
 
-        override suspend fun process(item: Int) = Unit
+        override fun process(item: Int) = Unit
     }
 
     class TriggerService(
@@ -92,15 +224,14 @@ class AdaptivePollerAutoConfigurationTest {
 
     class ManagedHandler(
         val trigger: PollingTrigger,
-        val status: PollingStatus,
     ) : PollingHandler<Int>,
         SmartLifecycle,
         DisposableBean {
         val processing = CountDownLatch(1)
-        val release = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
         val events = LinkedBlockingQueue<String>()
         private var running = false
-        private var worker: Job? = null
+        private val interrupted = CountDownLatch(1)
 
         override fun getPhase() = 0
 
@@ -117,27 +248,31 @@ class AdaptivePollerAutoConfigurationTest {
         }
 
         override fun destroy() {
-            events.add(if (worker?.isCancelled == true) "cancelled" else "destroy")
+            events.add(if (release.count > 0 && interrupted.await(5, TimeUnit.SECONDS)) "cancelled" else "destroy")
         }
 
-        override suspend fun claim(limit: Int): List<Int> {
+        override fun claim(limit: Int): List<Int> {
             events.add("claim")
             return listOf(1)
         }
 
-        override suspend fun process(item: Int) {
-            worker = currentCoroutineContext().job
+        override fun process(item: Int) {
             processing.countDown()
-            release.await()
+            try {
+                release.await()
+            } catch (failure: InterruptedException) {
+                interrupted.countDown()
+                throw failure
+            }
         }
 
-        override suspend fun onProcessSuccess(item: Int) {
+        override fun onProcessSuccess(item: Int) {
             events.add("ack")
         }
     }
 
     @Test
-    fun `a lifecycle handler can inject the trigger and status and stays open through acknowledgment`() {
+    fun `a lifecycle handler can inject the trigger and stays open through acknowledgment`() {
         val ctx =
             context("adaptive-poller.max-concurrency=1") {
                 register(ManagedHandler::class.java)
@@ -145,7 +280,6 @@ class AdaptivePollerAutoConfigurationTest {
         val handler = ctx.getBean(ManagedHandler::class.java)
         ctx.use {
             handler.trigger shouldBe ctx.getBean(PollingTrigger::class.java)
-            handler.status shouldBe ctx.getBean(PollingStatus::class.java)
             handler.processing.await(5, TimeUnit.SECONDS) shouldBe true
             // Release the worker in the poller's phase, before Spring stops the handler in phase zero.
             ctx.beanFactory.registerSingleton(
@@ -156,7 +290,7 @@ class AdaptivePollerAutoConfigurationTest {
                     override fun isRunning() = true
 
                     override fun stop() {
-                        handler.release.complete(Unit)
+                        handler.release.countDown()
                     }
                 },
             )
@@ -186,12 +320,12 @@ class AdaptivePollerAutoConfigurationTest {
                 PollingHandler::class.java,
                 Supplier {
                     object : PollingHandler<Int> {
-                        override suspend fun claim(limit: Int): List<Int> {
+                        override fun claim(limit: Int): List<Int> {
                             claims.add(this)
                             return emptyList()
                         }
 
-                        override suspend fun process(item: Int) = Unit
+                        override fun process(item: Int) = Unit
                     }
                 },
             )
@@ -249,17 +383,17 @@ class AdaptivePollerAutoConfigurationTest {
         val processed = LinkedBlockingQueue<Int>()
         val acknowledgements = LinkedBlockingQueue<Pair<Int, Double>>()
 
-        override suspend fun claim(limit: Int): List<Int> {
+        override fun claim(limit: Int): List<Int> {
             val batch = listOfNotNull(items.poll())
             firstClaim.countDown()
             return batch
         }
 
-        override suspend fun process(item: Int) {
+        override fun process(item: Int) {
             processed.add(item * 2)
         }
 
-        override suspend fun onProcessSuccess(item: Int) {
+        override fun onProcessSuccess(item: Int) {
             val inFlight = registry.get("adaptive.poller.in.flight").gauge().value()
             acknowledgements.add(item to inFlight)
         }
@@ -293,12 +427,12 @@ class AdaptivePollerAutoConfigurationTest {
 
         val handler =
             object : PollingHandler<Int> {
-                override suspend fun claim(limit: Int): List<Int> {
+                override fun claim(limit: Int): List<Int> {
                     check(!claimFails) { "claim failed" }
                     return emptyList()
                 }
 
-                override suspend fun process(item: Int) = Unit
+                override fun process(item: Int) = Unit
             }
 
         FilteredClassLoader("io.micrometer.core").use { loader ->
@@ -317,7 +451,11 @@ class AdaptivePollerAutoConfigurationTest {
 
     @Test
     fun `no handler means no dispatcher`() {
-        context().use { it.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true }
+        context().use {
+            it.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
+            it.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
+            it.containsBean("adaptivePollerWorkerExecutor") shouldBe false
+        }
     }
 
     @ParameterizedTest
@@ -327,6 +465,8 @@ class AdaptivePollerAutoConfigurationTest {
             register(IdleHandler::class.java, WorkNotifications::class.java)
         }.use {
             it.getBean(WorkNotifications::class.java).trigger shouldBe null
+            it.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
+            it.containsBean("adaptivePollerWorkerExecutor") shouldBe false
         }
     }
 
@@ -336,7 +476,7 @@ class AdaptivePollerAutoConfigurationTest {
             register(IdleHandler::class.java)
         }.use {
             it.getBeansOfType(PollingTrigger::class.java).size shouldBe 1
-            it.getBean(PollingStatus::class.java).failure shouldBe null
+            it.getBean(PollerControl::class.java).current?.failure shouldBe null
         }
     }
 

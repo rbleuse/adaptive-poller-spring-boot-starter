@@ -14,18 +14,27 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
+import org.springframework.boot.autoconfigure.condition.ConditionalOnThreading
 import org.springframework.boot.autoconfigure.condition.SearchStrategy
+import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration
 import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.boot.task.SimpleAsyncTaskExecutorBuilder
+import org.springframework.boot.task.ThreadPoolTaskExecutorBuilder
+import org.springframework.boot.thread.Threading
+import org.springframework.context.ApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
+import org.springframework.core.task.SimpleAsyncTaskExecutor
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import org.springframework.util.backoff.BackOff
+import java.util.concurrent.Executor
 
 /**
  * Configures an [AdaptivePoller] when the starter is enabled and a handler bean is present.
  *
  * The context must provide exactly one [PollingHandler].
  */
-@AutoConfiguration
+@AutoConfiguration(after = [TaskExecutionAutoConfiguration::class])
 @ConditionalOnBooleanProperty(
     prefix = AdaptivePollerProperties.PREFIX,
     name = ["enabled"],
@@ -38,6 +47,8 @@ class AdaptivePollerAutoConfiguration {
     companion object {
         private const val IDLE_BACKOFF_BEAN_NAME = "adaptivePollerIdleBackOff"
         private const val ERROR_BACKOFF_BEAN_NAME = "adaptivePollerErrorBackOff"
+        private const val COORDINATOR = "adaptivePollerCoordinatorExecutor"
+        private const val WORKER = "adaptivePollerWorkerExecutor"
         private const val ADAPTIVE_POLLER_BEAN_NAME = "adaptivePoller"
     }
 
@@ -63,6 +74,56 @@ class AdaptivePollerAutoConfiguration {
     @ConditionalOnMissingBean(name = [ERROR_BACKOFF_BEAN_NAME], search = SearchStrategy.CURRENT)
     fun adaptivePollerErrorBackOff(properties: AdaptivePollerProperties): BackOff = properties.createErrorBackoff()
 
+    @Bean(COORDINATOR, defaultCandidate = false)
+    @ConditionalOnMissingBean(name = [COORDINATOR], search = SearchStrategy.CURRENT)
+    @ConditionalOnThreading(Threading.PLATFORM)
+    internal fun platformCoordinator(builder: ObjectProvider<ThreadPoolTaskExecutorBuilder>) =
+        pool(builder, 1, "adaptive-poller-coordinator-")
+
+    @Bean(WORKER, defaultCandidate = false)
+    @ConditionalOnMissingBean(name = [WORKER], search = SearchStrategy.CURRENT)
+    @ConditionalOnThreading(Threading.PLATFORM)
+    internal fun platformWorkers(
+        builder: ObjectProvider<ThreadPoolTaskExecutorBuilder>,
+        properties: AdaptivePollerProperties,
+    ) = pool(builder, properties.maxConcurrency, "adaptive-poller-worker-")
+
+    private fun pool(
+        builder: ObjectProvider<ThreadPoolTaskExecutorBuilder>,
+        size: Int,
+        prefix: String,
+    ): ThreadPoolTaskExecutor =
+        builder
+            .getIfAvailable { ThreadPoolTaskExecutorBuilder() }
+            .corePoolSize(size)
+            .maxPoolSize(size)
+            .queueCapacity(size)
+            .acceptTasksAfterContextClose(true)
+            .threadNamePrefix(prefix)
+            .build()
+
+    @Bean(COORDINATOR, defaultCandidate = false)
+    @ConditionalOnMissingBean(name = [COORDINATOR], search = SearchStrategy.CURRENT)
+    @ConditionalOnThreading(Threading.VIRTUAL)
+    internal fun virtualCoordinator(builder: ObjectProvider<SimpleAsyncTaskExecutorBuilder>) =
+        virtual(builder, "adaptive-poller-coordinator-")
+
+    @Bean(WORKER, defaultCandidate = false)
+    @ConditionalOnMissingBean(name = [WORKER], search = SearchStrategy.CURRENT)
+    @ConditionalOnThreading(Threading.VIRTUAL)
+    internal fun virtualWorkers(builder: ObjectProvider<SimpleAsyncTaskExecutorBuilder>) = virtual(builder, "adaptive-poller-worker-")
+
+    private fun virtual(
+        builder: ObjectProvider<SimpleAsyncTaskExecutorBuilder>,
+        prefix: String,
+    ): SimpleAsyncTaskExecutor =
+        builder
+            .getIfAvailable { SimpleAsyncTaskExecutorBuilder() }
+            .virtualThreads(true)
+            .concurrencyLimit(SimpleAsyncTaskExecutor.UNBOUNDED_CONCURRENCY)
+            .threadNamePrefix(prefix)
+            .build()
+
     @Bean
     internal fun adaptivePollerControl() = PollerControl()
 
@@ -70,6 +131,9 @@ class AdaptivePollerAutoConfiguration {
     internal fun adaptivePoller(
         beanFactory: ConfigurableListableBeanFactory,
         control: PollerControl,
+        context: ApplicationContext,
+        @Qualifier(COORDINATOR) coordinator: Executor,
+        @Qualifier(WORKER) workers: Executor,
         properties: AdaptivePollerProperties,
         @Qualifier(IDLE_BACKOFF_BEAN_NAME) idleBackoff: BackOff,
         @Qualifier(ERROR_BACKOFF_BEAN_NAME) errorBackoff: BackOff,
@@ -77,6 +141,9 @@ class AdaptivePollerAutoConfiguration {
         AdaptivePoller(
             resolveHandler = localHandlerProvider(beanFactory),
             control = control,
+            context = context,
+            coordinator = coordinator,
+            workers = workers,
             properties = properties,
             idleBackoff = idleBackoff,
             errorBackoff = errorBackoff,

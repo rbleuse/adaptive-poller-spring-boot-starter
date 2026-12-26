@@ -2,8 +2,10 @@ package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -12,12 +14,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.slf4j.MDCContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import org.springframework.util.backoff.BackOff
-import java.util.UUID
+import java.util.concurrent.Executor
 import kotlin.time.Duration.Companion.milliseconds
 
 internal class Poller<T : Any>(
@@ -25,6 +29,8 @@ internal class Poller<T : Any>(
     private val properties: AdaptivePollerProperties,
     idleBackoff: BackOff,
     errorBackoff: BackOff,
+    private val workers: Executor,
+    private val onFailure: (Throwable) -> Unit = {},
 ) {
     companion object {
         private val logger = LoggerFactory.getLogger(Poller::class.java)
@@ -42,6 +48,7 @@ internal class Poller<T : Any>(
     private val idle = BackoffSequence(idleBackoff, interval)
     private val errors = BackoffSequence(errorBackoff, interval)
 
+    val completion = Job()
     val failure: Throwable? get() = state.value.failure
     val inFlight: Int get() = properties.maxConcurrency - state.value.free
 
@@ -49,38 +56,48 @@ internal class Poller<T : Any>(
 
     fun stop() = state.update { it.copy(stopped = true) }
 
-    // Catch child failures that are only propagated when the polling scope exits.
-    suspend fun run() = reportFailure { coroutineScope { poll() } }
+    fun start(coordinator: Executor) {
+        val context = MDCContext()
+        reportFailure {
+            coordinator.execute {
+                reportFailure { runBlocking(completion + context) { run() } }
+                completion.complete()
+            }
+        }
+    }
 
-    // Keep earlier failures reported by the loop or a worker while the scope is still active.
+    // Notify Spring immediately, even if another handler is still unwinding.
     private inline fun reportFailure(block: () -> Unit) {
         try {
             block()
         } catch (cause: Throwable) {
-            if (cause !is CancellationException) {
-                state.update { it.copy(stopped = true, failure = it.failure ?: cause) }
-            }
-            throw cause
+            if (!completion.isActive) return
+            if (state.getAndUpdate { it.copy(stopped = true, failure = it.failure ?: cause) }.failure != null) return
+            completion.cancel()
+            logger.error("Polling terminated", cause)
+            onFailure(cause)
         }
     }
 
-    private suspend fun CoroutineScope.poll() =
-        reportFailure {
-            while (true) {
-                ensureActive()
-                val capacity = awaitClaimCapacity()
-                if (capacity.stopped) break
-                if (capacity.pending) idle.reset()
-                pollOnce(capacity.free)
+    suspend fun run() =
+        coroutineScope {
+            reportFailure {
+                while (true) {
+                    ensureActive()
+                    val capacity = awaitClaimCapacity()
+                    if (capacity.stopped) break
+                    if (capacity.pending) idle.reset()
+                    pollOnce(capacity.free)
+                }
             }
         }
 
     private suspend fun CoroutineScope.pollOnce(limit: Int) {
-        val logContext = MDCContext(mapOf("pollId" to UUID.randomUUID().toString()))
-        withContext<Unit>(logContext) {
+        // Restore the coordinator MDC after each attempt, including empty and failed claims.
+        withContext<Unit>(MDCContext()) {
             attempt {
-                // A handler can cancel its own scope without cancelling the poller.
-                val items = coroutineScope { handler.claim(limit) }
+                val (items, logContext) = callHandler { handler.claim(limit) to MDCContext() }
+                if (Thread.interrupted()) throw InterruptedException()
                 errors.reset()
                 if (items.isEmpty()) return@attempt pause(idle.next())
 
@@ -88,6 +105,7 @@ internal class Poller<T : Any>(
                 this@pollOnce.dispatch(items, logContext)
                 if (items.size < limit) pause(interval)
             }.onFailure { failure ->
+                if (failure is InterruptedException) throw failure
                 logger.error("Polling failed, backing off before retry", failure)
                 awaitStop(errors.next())
             }
@@ -135,18 +153,28 @@ internal class Poller<T : Any>(
             currentCoroutineContext().ensureActive()
             if (state.value.free == 0) state.first { it.free > 0 }
             state.update { it.copy(free = it.free - 1) }
-            val worker = launch(logContext) { reportFailure { process(item) } }
+            // Spring selects the thread. A lazy child can be cancelled while still in its queue.
+            val worker =
+                launch(Dispatchers.Unconfined + logContext, start = CoroutineStart.LAZY) {
+                    reportFailure { process(item) }
+                }
             worker.invokeOnCompletion { state.update { it.copy(free = it.free + 1) } }
+            try {
+                workers.execute { worker.start() }
+            } catch (failure: Throwable) {
+                worker.cancel()
+                throw failure
+            }
         }
     }
 
     private suspend fun process(item: T) {
-        val failure = attempt { coroutineScope { handler.process(item) } }.exceptionOrNull()
+        val failure = attempt { callHandler { handler.process(item) } }.exceptionOrNull()
         // A non-cooperative handler can return normally after forced cancellation.
         currentCoroutineContext().ensureActive()
 
         attempt {
-            coroutineScope {
+            callHandler {
                 if (failure == null) handler.onProcessSuccess(item) else handler.onProcessFailure(item, failure)
             }
         }.onFailure { callback ->
@@ -157,7 +185,10 @@ internal class Poller<T : Any>(
     }
 }
 
-/** Only recover while the caller is active. Cancellation of a handler's own scope is local. */
+// Preserve the handler's original exception, including InterruptedException.
+private suspend fun <R> callHandler(block: () -> R): R = runInterruptible { runCatching(block) }.getOrThrow()
+
+/** A handler's own cancellation is recoverable while the poller is active. */
 private suspend inline fun attempt(block: () -> Unit): Result<Unit> =
     runCatching(block).onFailure {
         it.rethrowIfFatal()

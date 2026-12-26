@@ -11,6 +11,7 @@ import java.time.Duration
  * Settings bound from the `adaptive-poller` configuration prefix.
  *
  * @property enabled whether to enable the starter's auto-configuration
+ * @property liveness publication of unexpected failures to Spring Boot
  * @property maxConcurrency maximum number of occupied processing slots per poller, including callbacks. Must be positive.
  * @property refillThreshold number of free slots that makes a refill eligible immediately. Must be between one and
  * [maxConcurrency] inclusive.
@@ -35,6 +36,7 @@ data class AdaptivePollerProperties(
     val minWakeInterval: Duration = Duration.ZERO,
     val idleBackoff: Backoff = Backoff(),
     val errorBackoff: Backoff = Backoff(),
+    val liveness: Liveness = Liveness(),
 ) {
     companion object {
         internal const val PREFIX = "adaptive-poller"
@@ -52,6 +54,11 @@ data class AdaptivePollerProperties(
     internal fun createIdleBackoff(): BackOff = idleBackoff.create("$PREFIX.idle-backoff")
 
     internal fun createErrorBackoff(): BackOff = errorBackoff.create("$PREFIX.error-backoff")
+
+    /** Publish BROKEN on unexpected termination unless explicitly disabled. */
+    data class Liveness(
+        val enabled: Boolean = true,
+    )
 
     /** Determines how consecutive delays change within a backoff sequence. */
     enum class Strategy {

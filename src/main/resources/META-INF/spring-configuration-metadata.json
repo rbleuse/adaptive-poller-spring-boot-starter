@@ -1,6 +1,11 @@
 {
   "groups": [
     {
+      "name": "adaptive-poller.liveness",
+      "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Liveness",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
+    },
+    {
       "name": "adaptive-poller",
       "type": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties",
       "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties"
@@ -17,6 +22,13 @@
     }
   ],
   "properties": [
+    {
+      "name": "adaptive-poller.liveness.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Publish BROKEN to Spring Boot when polling terminates unexpectedly.",
+      "sourceType": "io.github.rbleuse.poller.configuration.AdaptivePollerProperties$Liveness",
+      "defaultValue": true
+    },
     {
       "name": "adaptive-poller.enabled",
       "type": "java.lang.Boolean",

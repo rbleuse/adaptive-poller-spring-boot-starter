@@ -10,6 +10,9 @@ permissions:
 
 jobs:
   test:
+    strategy:
+      matrix:
+        boot: ["4.0.0", "4.1.0", "4.2.0"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,11 +24,12 @@ jobs:
           distribution: zulu
           java-version: |
             17.0.19
+            21.0.11
             25.0.5
           cache: gradle
 
-      - name: Check lint, coverage and tests on Java 25 and 17
-        run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 check
+      - name: Check lint, coverage and tests on Java 17, 21 and 25
+        run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_21_X64 -PtestBootVersion=${{ matrix.boot }} check
 
   dependency-submission:
     needs: test

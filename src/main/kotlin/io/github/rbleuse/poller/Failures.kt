@@ -8,7 +8,7 @@ internal fun Throwable.rethrowIfFatal() {
     if (isFatal) throw this
     if (cause == null && suppressedExceptions.isEmpty()) return
 
-    // Coroutines can wrap the first failure and attach other child failures as suppressed exceptions.
+    // Child tasks and client libraries can wrap or suppress fatal failures.
     val pending = ArrayDeque<Throwable>()
     val seen = IdentityHashMap<Throwable, Boolean>()
     pending.add(this)
