@@ -1,10 +1,10 @@
 package io.github.rbleuse.poller.configuration
 
+import io.github.rbleuse.poller.exponentialBackoff
+import io.github.rbleuse.poller.linearBackoff
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.util.backoff.BackOff
-import org.springframework.util.backoff.BackOffExecution
 import org.springframework.util.backoff.FixedBackOff
-import java.math.MathContext
 import java.time.Duration
 
 /**
@@ -98,33 +98,14 @@ data class AdaptivePollerProperties(
                     FixedBackOff(initial, FixedBackOff.UNLIMITED_ATTEMPTS)
                 }
 
-                Strategy.EXPONENTIAL -> {
-                    val ceiling = maxMillis().toBigDecimal()
-                    require(multiplier.isFinite() && multiplier >= 1) { "$propertyPath.multiplier must be finite and >= 1" }
-                    val factor = multiplier.toBigDecimal()
-                    BackOff {
-                        var next = initial.toBigDecimal()
-                        BackOffExecution {
-                            val current = next.toLong()
-                            if (next < ceiling) {
-                                next = next.multiply(factor, MathContext.DECIMAL128).min(ceiling)
-                            }
-                            current
-                        }
-                    }
+                Strategy.LINEAR -> {
+                    linearBackoff(initial, maxMillis(), increment.checkedMillis("$propertyPath.increment"))
                 }
 
-                Strategy.LINEAR -> {
+                Strategy.EXPONENTIAL -> {
                     val max = maxMillis()
-                    val step = increment.checkedMillis("$propertyPath.increment")
-                    BackOff {
-                        var next = initial
-                        BackOffExecution {
-                            val current = next
-                            next += minOf(step, max - next)
-                            current
-                        }
-                    }
+                    require(multiplier.isFinite() && multiplier >= 1) { "$propertyPath.multiplier must be finite and >= 1" }
+                    exponentialBackoff(initial, max, multiplier)
                 }
             }
         }

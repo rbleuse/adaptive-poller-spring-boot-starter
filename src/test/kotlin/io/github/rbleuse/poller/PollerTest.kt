@@ -649,7 +649,7 @@ class PollerTest {
         }
 
     @ParameterizedTest
-    @ValueSource(strings = ["claim", "idle", "error", "process", "success", "failure"])
+    @ValueSource(strings = ["claim", "wrapped", "idle", "error", "process", "success", "failure"])
     fun `linkage errors terminate polling without retrying`(stage: String) =
         runTest {
             val fatal = NoSuchMethodError(stage)
@@ -660,6 +660,7 @@ class PollerTest {
                         if (++claims > 1) throw InternalError("unexpected retry")
                         when (stage) {
                             "claim" -> throw fatal
+                            "wrapped" -> throw IllegalStateException("claim failed", fatal)
                             "idle" -> emptyList()
                             "error" -> error("claim failed")
                             else -> listOf(1)
@@ -684,6 +685,60 @@ class PollerTest {
             claims shouldBe 1
             poller.failure shouldBe fatal
             poller.inFlight shouldBe 0
+        }
+
+    @Test
+    fun `a fatal child failure during cancellation takes precedence over a recoverable failure`() =
+        runTest {
+            val fatal = NoSuchMethodError("cleanup")
+            var claims = 0
+            var callbacks = 0
+            lateinit var poller: Poller<Int>
+            val work =
+                handler(
+                    claim = {
+                        if (++claims > 1) poller.stop()
+                        listOf(claims)
+                    },
+                    onFailure = { _, _ -> callbacks++ },
+                ) {
+                    val scope = CoroutineScope(currentCoroutineContext())
+                    scope.launch {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            throw fatal
+                        }
+                    }
+                    scope.launch { error("recoverable") }
+                }
+            poller = createPoller(work, AdaptivePollerProperties(maxConcurrency = 1))
+
+            shouldThrow<NoSuchMethodError> { poller.run() } shouldBe fatal
+            poller.failure shouldBe fatal
+            claims shouldBe 1
+            callbacks shouldBe 0
+            poller.inFlight shouldBe 0
+        }
+
+    @Test
+    fun `cyclic recoverable failures do not prevent a retry`() =
+        runTest {
+            val failure = IllegalStateException("claim")
+            failure.addSuppressed(IllegalArgumentException("cleanup", failure))
+            var claims = 0
+            lateinit var poller: Poller<Int>
+            val work =
+                handler({
+                    if (++claims == 1) throw failure
+                    poller.stop()
+                    emptyList()
+                })
+            poller = createPoller(work, defaults)
+
+            poller.run()
+            claims shouldBe 2
+            poller.failure shouldBe null
         }
 
     @Test

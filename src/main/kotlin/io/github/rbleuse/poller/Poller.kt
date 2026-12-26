@@ -17,7 +17,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import org.springframework.util.backoff.BackOff
-import org.springframework.util.backoff.BackOffExecution
 import java.util.UUID
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -29,15 +28,6 @@ internal class Poller<T : Any>(
 ) {
     companion object {
         private val logger = LoggerFactory.getLogger(Poller::class.java)
-
-        private fun Throwable.rethrowIfFatal() {
-            if (this is VirtualMachineError || this is LinkageError) throw this
-        }
-
-        private suspend fun checkActive(failure: Throwable?) {
-            failure?.rethrowIfFatal()
-            currentCoroutineContext().ensureActive()
-        }
     }
 
     private data class State(
@@ -49,8 +39,8 @@ internal class Poller<T : Any>(
 
     private val state = MutableStateFlow(State(properties.maxConcurrency))
     private val interval = properties.pollIntervalMillis
-    private val idle = Delays(idleBackoff, interval)
-    private val errors = Delays(errorBackoff, interval)
+    private val idle = BackoffSequence(idleBackoff, interval)
+    private val errors = BackoffSequence(errorBackoff, interval)
 
     val failure: Throwable? get() = state.value.failure
     val inFlight: Int get() = properties.maxConcurrency - state.value.free
@@ -60,10 +50,7 @@ internal class Poller<T : Any>(
     fun stop() = state.update { it.copy(stopped = true) }
 
     // Catch child failures that are only propagated when the polling scope exits.
-    suspend fun run() =
-        reportFailure {
-            coroutineScope { reportFailure { poll() } }
-        }
+    suspend fun run() = reportFailure { coroutineScope { poll() } }
 
     // Keep earlier failures reported by the loop or a worker while the scope is still active.
     private inline fun reportFailure(block: () -> Unit) {
@@ -77,52 +64,59 @@ internal class Poller<T : Any>(
         }
     }
 
-    private suspend fun CoroutineScope.poll() {
-        while (true) {
-            ensureActive()
-            val claimState = awaitClaimCapacity()
-            if (claimState.stopped) break
-            if (claimState.pending) idle.reset()
+    private suspend fun CoroutineScope.poll() =
+        reportFailure {
+            while (true) {
+                ensureActive()
+                val capacity = awaitClaimCapacity()
+                if (capacity.stopped) break
+                if (capacity.pending) idle.reset()
+                pollOnce(capacity.free)
+            }
+        }
 
-            val logContext = MDCContext(mapOf("pollId" to UUID.randomUUID().toString()))
-            withContext(logContext) {
-                try {
-                    // Isolate a handler cancelling its own scope from the long-lived dispatcher.
-                    val items = coroutineScope { handler.claim(claimState.free) }
-                    errors.reset()
-                    if (items.isEmpty()) {
-                        pause(idle.next())
-                    } else {
-                        idle.reset()
-                        this@poll.dispatch(items, logContext)
-                        if (items.size < claimState.free) pause(interval)
-                    }
-                } catch (failure: Throwable) {
-                    checkActive(failure)
-                    logger.error("Polling failed, backing off before retry", failure)
-                    withTimeoutOrNull(errors.next().milliseconds) { state.first { it.stopped } }
-                }
+    private suspend fun CoroutineScope.pollOnce(limit: Int) {
+        val logContext = MDCContext(mapOf("pollId" to UUID.randomUUID().toString()))
+        withContext<Unit>(logContext) {
+            attempt {
+                // A handler can cancel its own scope without cancelling the poller.
+                val items = coroutineScope { handler.claim(limit) }
+                errors.reset()
+                if (items.isEmpty()) return@attempt pause(idle.next())
+
+                idle.reset()
+                this@pollOnce.dispatch(items, logContext)
+                if (items.size < limit) pause(interval)
+            }.onFailure { failure ->
+                logger.error("Polling failed, backing off before retry", failure)
+                awaitStop(errors.next())
             }
         }
     }
 
     private suspend fun awaitClaimCapacity(): State {
-        val available = state.first { it.stopped || it.free > 0 }
+        var available = state.value
+        if (!available.stopped && available.free == 0) {
+            available = state.first { it.stopped || it.free > 0 }
+        }
         if (!available.stopped && available.free < properties.refillThreshold) {
             withTimeoutOrNull(properties.refillMaxWaitMillis.milliseconds) {
                 state.first { it.stopped || it.free >= properties.refillThreshold }
             }
         }
         // Only this loop consumes slots. A signal arriving after this snapshot belongs to the next claim.
-        return state.getAndUpdate { it.copy(pending = false) }
+        val snapshot = state.value
+        return if (snapshot.pending) state.getAndUpdate { it.copy(pending = false) } else snapshot
+    }
+
+    private suspend fun awaitStop(millis: Long) {
+        withTimeoutOrNull(millis.milliseconds) { state.first { it.stopped } }
     }
 
     private suspend fun pause(millis: Long) {
         withTimeoutOrNull(millis.milliseconds) {
             // Start the window with the pause. Further signals cannot extend it.
-            if (properties.minWakeIntervalMillis > 0) {
-                withTimeoutOrNull(properties.minWakeIntervalMillis.milliseconds) { state.first { it.stopped } }
-            }
+            if (properties.minWakeIntervalMillis > 0) awaitStop(properties.minWakeIntervalMillis)
             state.first { it.stopped || it.pending }
         }
     }
@@ -147,47 +141,25 @@ internal class Poller<T : Any>(
     }
 
     private suspend fun process(item: T) {
-        // Wait for each handler call's children and catch their failures inside this worker.
-        val failure = runCatching { coroutineScope { handler.process(item) } }.exceptionOrNull()
-        checkActive(failure)
+        val failure = attempt { coroutineScope { handler.process(item) } }.exceptionOrNull()
+        // A non-cooperative handler can return normally after forced cancellation.
+        currentCoroutineContext().ensureActive()
 
-        try {
+        attempt {
             coroutineScope {
-                if (failure == null) {
-                    handler.onProcessSuccess(item)
-                } else {
-                    handler.onProcessFailure(item, failure)
-                }
+                if (failure == null) handler.onProcessSuccess(item) else handler.onProcessFailure(item, failure)
             }
-        } catch (callback: Throwable) {
-            checkActive(callback)
+        }.onFailure { callback ->
             val message =
                 if (failure == null) "onProcessSuccess failed after successful processing" else "onProcessFailure failed"
             logger.error(message, callback)
         }
     }
-
-    /** A finite or broken custom policy must not permanently stop polling or create a hot loop. */
-    private class Delays(
-        private val policy: BackOff,
-        private val fallback: Long,
-    ) {
-        private var execution: BackOffExecution? = null
-
-        fun reset() {
-            execution = null
-        }
-
-        fun next(): Long {
-            try {
-                val delay = (execution ?: policy.start().also { execution = it }).nextBackOff()
-                if (delay > 0) return delay
-            } catch (failure: Throwable) {
-                failure.rethrowIfFatal()
-                logger.error("BackOff failed, using the polling interval", failure)
-            }
-            reset()
-            return fallback
-        }
-    }
 }
+
+/** Only recover while the caller is active. Cancellation of a handler's own scope is local. */
+private suspend inline fun attempt(block: () -> Unit): Result<Unit> =
+    runCatching(block).onFailure {
+        it.rethrowIfFatal()
+        currentCoroutineContext().ensureActive()
+    }

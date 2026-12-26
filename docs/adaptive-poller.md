@@ -67,10 +67,10 @@ config:
     edgeLabelBackground: "#181818"
 ---
 flowchart TB
-    slots("⏱ <b>awaitClaimCapacity()</b><br/>Wait for a free slot or stop.<br/>Below the threshold, wait for the<br/>threshold, timeout or stop."):::control
-    snapshot("Snapshot free slots and clear the pending flag"):::control
+    slots("⏱ <b>awaitClaimCapacity()</b><br/>Wait if all slots are occupied.<br/>Below the refill threshold, wait for the<br/>threshold, timeout or stop."):::control
+    snapshot("Snapshot free slots and consume any pending signal"):::control
     drain("Exit the claim loop<br/>Wait for active workers"):::base
-    claim("<b>handler.claim(free)</b><br/>Reset idle backoff first if the snapshot had a signal"):::base
+    claim("<b>pollOnce(limit)</b><br/>Call handler.claim(limit)"):::base
     reset("Reset error backoff after a successful claim"):::base
     empty("⏱ <b>pause(idle.next())</b>"):::wait
     dispatch("⚙ Reset idle backoff<br/><b>dispatch(items)</b><br/>Wait for a slot before launching each worker"):::work
@@ -80,7 +80,7 @@ flowchart TB
 
     slots --> snapshot
     snapshot -->|"Stopped"| drain
-    snapshot -->|"Running"| claim
+    snapshot -->|"Running. A consumed signal resets idle backoff."| claim
     claim -->|"Returned a batch"| reset
     claim -->|"Recoverable failure"| retry
     reset -->|"Empty"| empty
@@ -90,7 +90,7 @@ flowchart TB
     dispatch -->|"Recoverable failure"| retry
     empty & partial -->|"Timeout, eligible signal or stop()"| slots
     retry -->|"Timeout or stop()"| slots
-    claim & dispatch & empty & retry -.->|"VM or linkage error"| fatal
+    claim & dispatch & empty & retry -.->|"Fatal error in the failure, a cause or a suppressed exception"| fatal
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -101,7 +101,7 @@ flowchart TB
 
 By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A signal stays pending through the refill wait. Setting `refill-max-wait` to zero skips the window.
 
-`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it. The poller publishes the failure before it waits for cancelled workers to finish.
+`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it or when it appears as a cause or suppressed exception. The poller publishes the failure before it waits for cancelled workers to finish.
 
 ## 3. Local notifications
 
@@ -123,7 +123,7 @@ sequenceDiagram
     participant P as Poller
     participant H as PollingHandler
 
-    P->>P: Snapshot free slots and clear pending
+    P->>P: Snapshot free slots and consume any pending signal
     P->>H: claim(limit)
     loop Signals while the claim is in progress
         A->>T: trigger()
@@ -156,7 +156,7 @@ Signals coalesce until the next request snapshot. A signal arriving after that s
 
 Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. The [polling scope](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt) owns every worker. Workers handle recoverable errors locally, so other workers continue. A fatal error in processing or a callback cancels the polling scope and its other workers.
 
-The worker runs `process` and each callback in separate `coroutineScope` blocks. It waits for the children of `process` before choosing the callback. A recoverable child failure during processing leads to `onProcessFailure`. A recoverable child failure in a callback is logged and the slot is released. Neither stops future claims. Work launched in an unrelated scope is outside these guarantees.
+The worker runs `process` and each callback in separate `coroutineScope` blocks. It waits for the children of `process` before choosing the callback. While the worker is active, a recoverable processing failure leads to `onProcessFailure`. A recoverable failure in a callback is logged. If a child throws a fatal error during cleanup after a recoverable failure, the fatal error takes precedence and the run stops. Work launched in an unrelated scope is outside these guarantees.
 
 ```mermaid
 ---
@@ -183,10 +183,10 @@ flowchart TB
 
     take --> processItem
     take -.->|"Cancelled before the worker starts"| release
-    processItem -->|"Processing and children completed successfully"| success
+    processItem -->|"Processing succeeded and worker active"| success
     processItem -->|"Recoverable failure and worker active"| failure
-    processItem & success & failure -.->|"Cancelled"| release
-    processItem & success & failure -.->|"VM or linkage error"| fatal
+    processItem & success & failure -.->|"Worker cancelled without a fatal error"| release
+    processItem & success & failure -.->|"Fatal error in the failure, a cause or a suppressed exception"| fatal
     fatal --> release
     success & failure -->|"Callback completes"| release
     success & failure -->|"Recoverable callback failure"| log

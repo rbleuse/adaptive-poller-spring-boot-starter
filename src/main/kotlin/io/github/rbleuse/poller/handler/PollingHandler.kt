@@ -9,7 +9,8 @@ package io.github.rbleuse.poller.handler
  * those children follow the same rules as failures thrown directly by the handler.
  * Handlers should bound their I/O, including in callbacks. A stalled claim delays all subsequent
  * claims, and a stalled worker or callback holds its slot until it finishes.
- * A [VirtualMachineError] or [LinkageError] stops polling and cancels outstanding work.
+ * A [VirtualMachineError] or [LinkageError] stops polling and cancels outstanding work,
+ * even when wrapped as a cause or suppressed by another failure.
  *
  * @param T type of work item reserved by this handler
  */

@@ -130,7 +130,7 @@ Each claim gets a UUID in the SLF4J MDC under `pollId`. The poller and the handl
 - Configure I/O timeouts in the client used by the handler. A stuck claim prevents any further claims, and stuck processing or callbacks can occupy all slots.
 - On Spring shutdown, `SmartLifecycle` stops new claims, wakes waits, and drains any admitted claim and its items and callbacks. Allow enough time with `spring.lifecycle.timeout-per-shutdown-phase`. If destruction starts before the drain finishes, the poller cancels outstanding coroutines. Processing that returns after cancellation skips its callback.
 - If your handler or a resource it needs implements `SmartLifecycle`, give it a lower phase than the poller (`Int.MAX_VALUE`), for example `override fun getPhase() = 0`. Spring waits for the poller's phase to drain before stopping lower phases. Beans in the same phase can stop concurrently.
-- A `VirtualMachineError` or `LinkageError` during a claim, dispatch, processing, callback or backoff ends the run and cancels outstanding work. The poller skips retries and fallback delays for these errors. Recoverable failures still follow the normal callback and backoff rules.
+- A `VirtualMachineError` or `LinkageError` during a claim, dispatch, processing, callback or backoff ends the run and cancels outstanding work. This includes fatal errors found in causes or suppressed exceptions, even if a recoverable failure occurred first. Recoverable failures still follow the normal callback and backoff rules.
 
 If Micrometer is present and Spring can select a `MeterRegistry`, the `adaptive.poller.in.flight` gauge reports occupied slots, including callbacks. Use a separate registry per poller if several contexts run their own pollers. The gauge has no context tag.
 

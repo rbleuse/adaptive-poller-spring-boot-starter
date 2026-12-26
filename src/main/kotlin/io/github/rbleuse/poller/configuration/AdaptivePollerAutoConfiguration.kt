@@ -66,7 +66,6 @@ class AdaptivePollerAutoConfiguration {
     @Bean
     internal fun adaptivePollerControl() = PollerControl()
 
-    /** Look up names locally so resolving a handler cannot instantiate a lazy handler in a parent. */
     @Bean(ADAPTIVE_POLLER_BEAN_NAME)
     internal fun adaptivePoller(
         beanFactory: ConfigurableListableBeanFactory,
@@ -74,7 +73,17 @@ class AdaptivePollerAutoConfiguration {
         properties: AdaptivePollerProperties,
         @Qualifier(IDLE_BACKOFF_BEAN_NAME) idleBackoff: BackOff,
         @Qualifier(ERROR_BACKOFF_BEAN_NAME) errorBackoff: BackOff,
-    ): AdaptivePoller {
+    ): AdaptivePoller =
+        AdaptivePoller(
+            resolveHandler = localHandlerProvider(beanFactory),
+            control = control,
+            properties = properties,
+            idleBackoff = idleBackoff,
+            errorBackoff = errorBackoff,
+        )
+
+    /** Select one local candidate without instantiating a lazy parent or caching a prototype. */
+    private fun localHandlerProvider(beanFactory: ConfigurableListableBeanFactory): () -> PollingHandler<*> {
         val names =
             beanFactory.getBeanNamesForType(PollingHandler::class.java).filter { name ->
                 if (!beanFactory.containsBeanDefinition(name)) return@filter true
@@ -84,13 +93,7 @@ class AdaptivePollerAutoConfiguration {
         require(names.size == 1) { "Declare exactly one PollingHandler, found ${names.size}" }
         val name = names.single()
         beanFactory.registerDependentBean(name, ADAPTIVE_POLLER_BEAN_NAME)
-        return AdaptivePoller(
-            resolveHandler = { beanFactory.getBean(name, PollingHandler::class.java) },
-            control = control,
-            properties = properties,
-            idleBackoff = idleBackoff,
-            errorBackoff = errorBackoff,
-        )
+        return { beanFactory.getBean(name, PollingHandler::class.java) }
     }
 
     /** Configures the poller's metrics when Micrometer is on the classpath. */
