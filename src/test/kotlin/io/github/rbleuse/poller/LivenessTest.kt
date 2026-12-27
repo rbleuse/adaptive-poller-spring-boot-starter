@@ -17,6 +17,7 @@ import org.springframework.boot.context.event.ApplicationStartedEvent
 import org.springframework.context.ApplicationEvent
 import org.springframework.context.ApplicationListener
 import org.springframework.context.ConfigurableApplicationContext
+import org.springframework.context.PayloadApplicationEvent
 import org.springframework.context.support.GenericApplicationContext
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit
 
 class LivenessTest {
     private val events = CopyOnWriteArrayList<LivenessState>()
+    private val failures = CopyOnWriteArrayList<PollerFailedEvent>()
     private val broken = CountDownLatch(1)
     private val fatal = NoSuchMethodError("fatal")
     private val firstClaim = CountDownLatch(1)
@@ -33,10 +35,10 @@ class LivenessTest {
 
     private fun launch(
         early: Boolean = false,
-        enabled: Boolean = true,
+        enabled: Boolean? = null,
     ): ConfigurableApplicationContext {
         fail = early
-        val options = if (enabled) emptyArray() else arrayOf("--adaptive-poller.liveness.enabled=false")
+        val options = enabled?.let { arrayOf("--adaptive-poller.liveness.enabled=$it") } ?: emptyArray()
         val work =
             handler(claim = {
                 firstClaim.countDown()
@@ -51,6 +53,9 @@ class LivenessTest {
                 addListeners(
                     ApplicationListener<ApplicationEvent> { event ->
                         if (early && event is ApplicationStartedEvent) check(broken.await(5, TimeUnit.SECONDS))
+                        if (event is PayloadApplicationEvent<*>) {
+                            (event.payload as? PollerFailedEvent)?.let(failures::add)
+                        }
                         if (event is AvailabilityChangeEvent<*>) {
                             val state = event.state
                             if (state is LivenessState) events.add(state)
@@ -68,6 +73,7 @@ class LivenessTest {
         val run = getBean<PollerControl>().current!!
         getBean<AdaptivePoller>().job!!.awaitCompletion()
         run.failure shouldBe fatal
+        failures.toList() shouldBe listOf(PollerFailedEvent(run, fatal))
     }
 
     @ParameterizedTest
@@ -80,6 +86,7 @@ class LivenessTest {
             )
         paths.forEach { javaClass.classLoader.getResource(it) shouldBe null }
         launch(enabled = enabled).use {
+            it.getBeansOfType(PollerLivenessListener::class.java).isNotEmpty() shouldBe enabled
             val availability = it.getBean<ApplicationAvailability>()
             availability.livenessState shouldBe LivenessState.CORRECT
             it.failAfterStartup()
@@ -101,6 +108,22 @@ class LivenessTest {
     fun `normal shutdown leaves liveness untouched`() {
         launch().use { firstClaim.await(5, TimeUnit.SECONDS) shouldBe true }
         events.toList() shouldBe listOf(LivenessState.CORRECT)
+    }
+
+    @Test
+    fun `a delayed failure from a previous run does not break the current run`() {
+        launch().use { context ->
+            context.failAfterStartup()
+            val previous = failures.single()
+            fail = false
+            context.getBean<AdaptivePoller>().start()
+            AvailabilityChangeEvent.publish(context, LivenessState.CORRECT)
+
+            context.publishEvent(previous)
+
+            context.getBean<ApplicationAvailability>().livenessState shouldBe LivenessState.CORRECT
+            events.toList() shouldBe listOf(LivenessState.CORRECT, LivenessState.BROKEN, LivenessState.CORRECT)
+        }
     }
 
     @Test

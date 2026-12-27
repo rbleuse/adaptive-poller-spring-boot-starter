@@ -400,6 +400,8 @@ class AdaptivePollerAutoConfigurationTest {
 
     private fun assertDisabled(ctx: ConfigurableApplicationContext) {
         ctx.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
+        ctx.getBeansOfType(Poller::class.java).isEmpty() shouldBe true
+        ctx.getBeansOfType(PollerLivenessListener::class.java).isEmpty() shouldBe true
         ctx.containsBean("adaptivePoller") shouldBe false
         ctx.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
         ctx.containsBean("adaptivePollerWorkerExecutor") shouldBe false

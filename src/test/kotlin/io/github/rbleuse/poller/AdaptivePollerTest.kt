@@ -3,15 +3,10 @@ package io.github.rbleuse.poller
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.kotest.matchers.shouldBe
-import io.mockk.every
-import io.mockk.mockk
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
-import org.springframework.boot.availability.AvailabilityChangeEvent
-import org.springframework.boot.availability.LivenessState
-import org.springframework.context.ApplicationContext
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -25,25 +20,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class AdaptivePollerTest {
-    private val failures = CopyOnWriteArrayList<Any>()
+    private val failures = CopyOnWriteArrayList<Throwable>()
     private val published = CountDownLatch(1)
 
     private val workers = Executors.newFixedThreadPool(2)
     private val coordinator = Executors.newSingleThreadExecutor()
-    private var onBroken: () -> Unit = {}
-    private val context = mockk<ApplicationContext>()
-
-    init {
-        every { context.publishEvent(any<AvailabilityChangeEvent<*>>()) } answers {
-            val event = firstArg<AvailabilityChangeEvent<*>>()
-            if (event.state == LivenessState.BROKEN) {
-                failures.add(event.source)
-                published.countDown()
-                onBroken()
-            }
-        }
-    }
-
+    private var onFailureEvent: () -> Unit = {}
     private var lifecycle: AdaptivePoller? = null
 
     @AfterEach
@@ -60,16 +42,24 @@ class AdaptivePollerTest {
         properties: AdaptivePollerProperties = AdaptivePollerProperties(),
         executor: Executor = coordinator,
         workerExecutor: Executor = workers,
-    ) = AdaptivePoller(
-        { handler },
-        control,
-        properties,
-        properties.createIdleBackoff(),
-        properties.createErrorBackoff(),
-        executor,
-        workerExecutor,
-        context,
-    ).also { lifecycle = it }
+    ): AdaptivePoller {
+        val poller =
+            Poller(
+                resolveHandler = { handler },
+                properties = properties,
+                idleBackoff = properties.createIdleBackoff(),
+                errorBackoff = properties.createErrorBackoff(),
+                coordinator = executor,
+                workers = workerExecutor,
+            ) { event ->
+                event as PollerFailedEvent
+                check(event.run === control.current)
+                failures.add(event.cause)
+                published.countDown()
+                onFailureEvent()
+            }
+        return AdaptivePoller(poller, control).also { lifecycle = it }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = [true, false])
@@ -285,7 +275,7 @@ class AdaptivePollerTest {
     @ParameterizedTest
     @ValueSource(booleans = [true, false])
     fun `a fatal callback survives publication errors and prevents new work`(success: Boolean) {
-        onBroken = { error("broken listener") }
+        onFailureEvent = { error("broken listener") }
         val fatal = NoSuchMethodError("callback")
         var claims = 0
         val work =
@@ -304,7 +294,7 @@ class AdaptivePollerTest {
     }
 
     @Test
-    fun `a client interruption and recoverable item and callback failures leave liveness untouched`() {
+    fun `a client interruption and recoverable item and callback failures do not publish a fatal failure`() {
         val failed = CountDownLatch(1)
         var calls = 0
         val work =
@@ -372,7 +362,7 @@ class AdaptivePollerTest {
         val started = CountDownLatch(1)
         val interrupted = CountDownLatch(1)
         val releaseListener = CountDownLatch(1)
-        onBroken = { releaseListener.await() }
+        onFailureEvent = { releaseListener.await() }
         val work =
             handler(claim = { listOf(1, 2) }) { item ->
                 if (item == 2) {

@@ -24,13 +24,13 @@ class PollerLoggingTest {
         val seen = ConcurrentHashMap<String, Map<String, String>>()
         val second = CountDownLatch(1)
         val properties = AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1)
-        lateinit var poller: Poller<Int>
+        lateinit var run: Poller.Run<*>
         val work =
             handler(
                 claim = {
                     before.add(MDC.getCopyOfContextMap())
                     MDC.put("batch", before.size.toString())
-                    if (before.size == 4) poller.stop()
+                    if (before.size == 4) run.stop()
                     when (before.size) {
                         1 -> error("retry")
                         2 -> emptyList()
@@ -56,12 +56,12 @@ class PollerLoggingTest {
             }
 
         val backoff = FixedBackOff(1, 1)
-        poller = Poller(work, properties, backoff, backoff, workers)
+        run = Poller({ work }, properties, backoff, backoff, coordinator, workers) {}.createRun()
         coordinator.submit { MDC.put("existing", "value") }.get()
-        val job = runBlocking(MDCContext(parent)) { poller.start(coordinator) }
+        val job = runBlocking(MDCContext(parent)) { run.start() }
         try {
             job.awaitCompletion()
-            poller.failure shouldBe null
+            run.failure shouldBe null
             before shouldBe List(4) { parent }
             for (item in 1..3) {
                 val batch = parent + ("batch" to if (item == 3) "4" else "3")

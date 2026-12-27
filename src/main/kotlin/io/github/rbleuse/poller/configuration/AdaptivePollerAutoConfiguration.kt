@@ -1,7 +1,9 @@
 package io.github.rbleuse.poller.configuration
 
 import io.github.rbleuse.poller.AdaptivePoller
+import io.github.rbleuse.poller.Poller
 import io.github.rbleuse.poller.PollerControl
+import io.github.rbleuse.poller.PollerLivenessListener
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.beans.factory.ObjectProvider
@@ -18,6 +20,7 @@ import org.springframework.boot.autoconfigure.condition.SearchStrategy
 import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration
 import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationContext
+import org.springframework.context.ApplicationEventPublisher
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Import
 import org.springframework.util.backoff.BackOff
@@ -53,27 +56,41 @@ class AdaptivePollerAutoConfiguration {
     @Bean
     internal fun adaptivePollerControl() = PollerControl()
 
-    @Bean(ADAPTIVE_POLLER_BEAN_NAME)
-    internal fun adaptivePoller(
+    @Bean
+    internal fun adaptivePollerEngine(
         beanFactory: ConfigurableListableBeanFactory,
-        control: PollerControl,
-        context: ApplicationContext,
-        @Qualifier(COORDINATOR_EXECUTOR_BEAN_NAME) coordinator: Executor,
-        @Qualifier(WORKER_EXECUTOR_BEAN_NAME) workers: Executor,
         properties: AdaptivePollerProperties,
         @Qualifier(IDLE_BACKOFF_BEAN_NAME) idleBackoff: BackOff,
         @Qualifier(ERROR_BACKOFF_BEAN_NAME) errorBackoff: BackOff,
-    ): AdaptivePoller =
-        AdaptivePoller(
-            resolveHandler = localHandlerProvider(beanFactory),
-            control = control,
-            context = context,
-            coordinator = coordinator,
-            workers = workers,
-            properties = properties,
-            idleBackoff = idleBackoff,
-            errorBackoff = errorBackoff,
-        )
+        @Qualifier(COORDINATOR_EXECUTOR_BEAN_NAME) coordinator: Executor,
+        @Qualifier(WORKER_EXECUTOR_BEAN_NAME) workers: Executor,
+        publisher: ApplicationEventPublisher,
+    ) = Poller(
+        resolveHandler = localHandlerProvider(beanFactory),
+        properties = properties,
+        idleBackoff = idleBackoff,
+        errorBackoff = errorBackoff,
+        coordinator = coordinator,
+        workers = workers,
+        publisher = publisher,
+    )
+
+    @Bean(ADAPTIVE_POLLER_BEAN_NAME)
+    internal fun adaptivePoller(
+        poller: Poller,
+        control: PollerControl,
+    ) = AdaptivePoller(poller, control)
+
+    @Bean
+    @ConditionalOnBooleanProperty(
+        prefix = AdaptivePollerProperties.PREFIX,
+        name = ["liveness.enabled"],
+        matchIfMissing = true,
+    )
+    internal fun adaptivePollerLivenessListener(
+        context: ApplicationContext,
+        control: PollerControl,
+    ) = PollerLivenessListener(context, control)
 
     /** Select one local candidate without instantiating a lazy parent or caching a prototype. */
     private fun localHandlerProvider(beanFactory: ConfigurableListableBeanFactory): () -> PollingHandler<*> {
