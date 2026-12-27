@@ -2,7 +2,7 @@
 
 ## Hybrid polling engine
 
-The public contract is synchronous. Java and Kotlin handlers can block while the poller controls concurrency. A single run owns its coroutine jobs. [Migration steps](../CHANGELOG.md) cover recompilation, logging and deployment.
+The public contract is synchronous. Java and Kotlin handlers can block while the poller controls concurrency. A single run owns its coroutine jobs.
 
 | Responsibility | Owner |
 | --- | --- |

@@ -83,15 +83,12 @@ internal class Poller<T : Any>(
         }
 
     private inline fun CoroutineScope.reportFailure(block: () -> Unit) {
-        try {
-            block()
-        } catch (cause: Throwable) {
-            if (isActive) fail(cause)
-        }
+        runCatching(block).onFailure { if (isActive) fail(it) }
     }
 
     private fun CoroutineScope.fail(cause: Throwable) {
-        if (state.getAndUpdate { it.copy(stopped = true, failure = it.failure ?: cause) }.failure != null) return
+        val previous = state.getAndUpdate { it.copy(stopped = true, failure = it.failure ?: cause) }
+        if (previous.failure != null) return
         // Interrupt siblings before notifying potentially blocking Spring listeners.
         cancel()
         logger.error("Polling terminated", cause)
@@ -103,13 +100,7 @@ internal class Poller<T : Any>(
         val claim = runInterruptible(MDCContext()) { attempt { handler.claim(limit) to MDCContext() } }
         val (items, logContext) = claim.getOrElse { return backOff(it) }
         errors.reset()
-
-        attempt {
-            if (items.isEmpty()) return@attempt pause(idle.next())
-            idle.reset()
-            dispatch(items, logContext)
-            if (items.size < limit) pause(interval)
-        }.onFailure { backOff(it) }
+        attempt { handleBatch(items, logContext, limit) }.onFailure { backOff(it) }
     }
 
     private suspend fun backOff(failure: Throwable) {
@@ -144,22 +135,27 @@ internal class Poller<T : Any>(
         }
     }
 
-    // A graceful shutdown drains the entire accepted batch, even if it exceeds capacity.
-    private suspend fun CoroutineScope.dispatch(
+    private suspend fun CoroutineScope.handleBatch(
         items: List<T>,
         logContext: MDCContext,
+        limit: Int,
     ) {
+        if (items.isEmpty()) return pause(idle.next())
+        idle.reset()
+        val workerContext = workerDispatcher + logContext
+        // A graceful shutdown drains the entire accepted batch, even if it exceeds capacity.
         for (item in items) {
             ensureActive()
             if (state.value.free == 0) state.first { it.free > 0 }
             state.update { it.copy(free = it.free - 1) }
-            launch(workerDispatcher + logContext) {
-                this@dispatch.reportFailure { runInterruptible { process(item) } }
+            launch(workerContext) {
+                this@handleBatch.reportFailure { runInterruptible { process(item) } }
             }.invokeOnCompletion { cause ->
                 state.update { it.copy(free = it.free + 1) }
                 if (cause != null && isActive) logger.warn("Worker cancelled before completion", cause)
             }
         }
+        if (items.size < limit) pause(interval)
     }
 
     private fun CoroutineScope.process(item: T) {

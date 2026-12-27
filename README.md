@@ -2,7 +2,7 @@
 
 Adaptive Poller runs one background poller per Spring Boot application context that declares a local handler. It reserves work up to the available capacity, processes items concurrently, and backs off when the source is empty or a claim fails.
 
-Java and Kotlin handlers share a synchronous interface. Spring manages the executors. The starter uses Kotlin coroutines internally for timing and cancellation. The handler API needs no coroutine types. See [how the hybrid engine works](docs/adaptive-poller.md#hybrid-polling-engine). [Read the migration notes](CHANGELOG.md) before upgrading, especially if you use detached tasks or custom health checks.
+Java and Kotlin handlers share a synchronous interface. Spring manages the executors. The starter uses Kotlin coroutines internally for timing and cancellation. The handler API needs no coroutine types. See [how the hybrid engine works](docs/adaptive-poller.md#hybrid-polling-engine).
 
 ## Install
 
