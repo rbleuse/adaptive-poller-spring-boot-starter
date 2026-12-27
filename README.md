@@ -230,7 +230,9 @@ With standard mappings the response changes from 200 to 503. Three consecutive f
 
 ## Development
 
-Use JDK 25 to build the starter and install JDKs 17 and 21 for runtime tests. Run `./gradlew check` for all three JDKs, the isolated Java and Kotlin consumers, the Actuator HTTP tests, lint and an 80% coverage minimum. The default test baseline is Boot 4.0.0. CI also runs `./gradlew check -PtestBootVersion=4.1.0` and `./gradlew check -PtestBootVersion=4.2.0`. See the [performance comparison](docs/benchmark/README.md) for the migration measurements. To build the JAR as well, run the full build.
+Use JDK 25 to build the starter and install JDKs 17 and 21 for runtime tests. `./gradlew check` runs the test suite on all three JDKs, checks Kotlin formatting and enforces 80% minimum coverage. The suite includes Java and Kotlin handler tests. The [liveness tests](src/test/kotlin/io/github/rbleuse/poller/LivenessTest.kt) verify Spring Boot availability events without Actuator or a web server.
+
+The default test baseline is Boot 4.0.0. CI also runs `./gradlew check -PtestBootVersion=4.1.0` and `./gradlew check -PtestBootVersion=4.2.0`. See the [performance comparison](docs/benchmark/README.md) for the migration measurements. To build the JAR as well, run the full build.
 
 ```sh
 ./gradlew clean build

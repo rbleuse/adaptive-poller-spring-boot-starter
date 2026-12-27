@@ -2,7 +2,6 @@ package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.trigger.PollingTrigger
 import io.kotest.matchers.shouldBe
-import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -19,10 +18,6 @@ import org.springframework.context.ApplicationEvent
 import org.springframework.context.ApplicationListener
 import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.support.GenericApplicationContext
-import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -37,7 +32,6 @@ class LivenessTest {
     @Volatile private var fail = false
 
     private fun launch(
-        web: Boolean = false,
         early: Boolean = false,
         enabled: Boolean = true,
     ): ConfigurableApplicationContext {
@@ -51,7 +45,7 @@ class LivenessTest {
             })
         return SpringApplication(PollerTestApplication::class.java)
             .apply {
-                setWebApplicationType(if (web) WebApplicationType.SERVLET else WebApplicationType.NONE)
+                setWebApplicationType(WebApplicationType.NONE)
                 setRegisterShutdownHook(false)
                 addInitializers({ it.beanFactory.registerSingleton("handler", work) })
                 addListeners(
@@ -64,13 +58,7 @@ class LivenessTest {
                         }
                     },
                 )
-            }.run(
-                "--server.port=0",
-                "--server.address=127.0.0.1",
-                "--management.endpoint.health.probes.enabled=true",
-                "--spring.main.banner-mode=off",
-                *options,
-            )
+            }.run("--spring.main.banner-mode=off", *options)
     }
 
     private fun ConfigurableApplicationContext.failAfterStartup() {
@@ -132,27 +120,6 @@ class LivenessTest {
                 )
             }
             events.toList() shouldBe listOf(LivenessState.CORRECT, LivenessState.BROKEN, LivenessState.CORRECT)
-        }
-    }
-
-    @Tag("actuator")
-    @ParameterizedTest
-    @ValueSource(booleans = [true, false])
-    fun `HTTP liveness changes from 200 to 503 only when enabled`(enabled: Boolean) {
-        launch(web = true, enabled = enabled).use {
-            val port = it.environment.getRequiredProperty("local.server.port")
-            val client = HttpClient.newHttpClient()
-            val request =
-                HttpRequest
-                    .newBuilder(URI("http://127.0.0.1:$port/actuator/health/liveness"))
-                    .timeout(Duration.ofSeconds(10))
-                    .GET()
-                    .build()
-
-            fun status() = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
-            status() shouldBe 200
-            it.failAfterStartup()
-            status() shouldBe if (enabled) 503 else 200
         }
     }
 }

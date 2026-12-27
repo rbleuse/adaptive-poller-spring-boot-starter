@@ -376,4 +376,4 @@ flowchart TD
     ready -->|No| done
 ```
 
-`AdaptivePoller` uses the application context's event publisher. Publication errors are logged separately. A recoverable error, an idle loop or a saturated worker pool leaves the run alive. The poller never changes readiness or publishes a healthy state. See [probe configuration](../README.md#liveness-and-kubernetes) and [the HTTP and non-web tests](../src/test/kotlin/io/github/rbleuse/poller/LivenessTest.kt).
+`AdaptivePoller` uses the application context's event publisher. Publication errors are logged separately. A recoverable error, an idle loop or a saturated worker pool leaves the run alive. The poller never changes readiness or publishes a healthy state. See [probe configuration](../README.md#liveness-and-kubernetes) and [the liveness tests without Actuator](../src/test/kotlin/io/github/rbleuse/poller/LivenessTest.kt).
