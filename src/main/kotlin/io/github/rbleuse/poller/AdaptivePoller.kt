@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
+import org.springframework.beans.factory.getBeanProvider
 import org.springframework.boot.availability.ApplicationAvailability
 import org.springframework.boot.availability.AvailabilityChangeEvent
 import org.springframework.boot.availability.LivenessState
@@ -40,7 +41,7 @@ internal class AdaptivePoller(
     DisposableBean,
     ApplicationListener<ApplicationReadyEvent> {
     private companion object {
-        val logger = LoggerFactory.getLogger(AdaptivePoller::class.java)
+        private val logger = LoggerFactory.getLogger(AdaptivePoller::class.java)
     }
 
     val inFlight: Int get() = control.current?.inFlight ?: 0
@@ -92,7 +93,7 @@ internal class AdaptivePoller(
         if (event.applicationContext !== context || !properties.liveness.enabled) return
         val failure = control.current?.failure ?: return
         // Boot can overwrite an early failure with CORRECT after ApplicationStartedEvent.
-        if (context.getBeanProvider(ApplicationAvailability::class.java).ifAvailable?.livenessState == LivenessState.CORRECT) {
+        if (context.getBeanProvider<ApplicationAvailability>().ifAvailable?.livenessState == LivenessState.CORRECT) {
             publishFailure(failure)
         }
     }

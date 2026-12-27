@@ -31,7 +31,7 @@ internal class Poller<T : Any>(
     workers: Executor,
     private val onFailure: (Throwable) -> Unit = {},
 ) {
-    companion object {
+    private companion object {
         private val logger = LoggerFactory.getLogger(Poller::class.java)
     }
 
