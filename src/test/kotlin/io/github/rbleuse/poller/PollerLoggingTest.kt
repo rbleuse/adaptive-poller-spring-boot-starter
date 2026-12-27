@@ -1,7 +1,6 @@
 package io.github.rbleuse.poller
 
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
-import io.github.rbleuse.poller.handler.PollingHandler
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -26,58 +25,38 @@ class PollerLoggingTest {
         val second = CountDownLatch(1)
         val properties = AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1)
         lateinit var poller: Poller<Int>
-        val handler =
-            object : PollingHandler<Int> {
-                override fun claim(limit: Int): List<Int> {
+        val work =
+            handler(
+                claim = {
                     before.add(MDC.getCopyOfContextMap())
                     MDC.put("batch", before.size.toString())
-                    return when (before.size) {
-                        1 -> {
-                            error("retry")
-                        }
-
-                        2 -> {
-                            emptyList()
-                        }
-
-                        3 -> {
-                            listOf(1, 2)
-                        }
-
-                        else -> {
-                            poller.stop()
-                            listOf(3)
-                        }
+                    if (before.size == 4) poller.stop()
+                    when (before.size) {
+                        1 -> error("retry")
+                        2 -> emptyList()
+                        3 -> listOf(1, 2)
+                        else -> listOf(3)
                     }
-                }
-
-                override fun process(item: Int) {
-                    if (item == 1) check(second.await(5, TimeUnit.SECONDS))
-                    seen["process$item"] = MDC.getCopyOfContextMap()
-                    runBlocking(MDCContext()) {
-                        withContext(Dispatchers.Default) { seen["child$item"] = MDC.getCopyOfContextMap() }
-                    }
-                    if (item == 3) {
-                        second.countDown()
-                        error("processing")
-                    }
-                }
-
-                override fun onProcessSuccess(item: Int) {
+                },
+                onSuccess = { item ->
                     seen["success$item"] = MDC.getCopyOfContextMap()
                     MDC.put("dirty", "yes")
+                },
+                onFailure = { item, _ -> seen["failure$item"] = MDC.getCopyOfContextMap() },
+            ) { item ->
+                if (item == 1) check(second.await(5, TimeUnit.SECONDS))
+                seen["process$item"] = MDC.getCopyOfContextMap()
+                runBlocking(MDCContext()) {
+                    withContext(Dispatchers.Default) { seen["child$item"] = MDC.getCopyOfContextMap() }
                 }
-
-                override fun onProcessFailure(
-                    item: Int,
-                    cause: Throwable,
-                ) {
-                    seen["failure$item"] = MDC.getCopyOfContextMap()
+                if (item == 3) {
+                    second.countDown()
+                    error("processing")
                 }
             }
 
         val backoff = FixedBackOff(1, 1)
-        poller = Poller(handler, properties, backoff, backoff, workers)
+        poller = Poller(work, properties, backoff, backoff, workers)
         coordinator.submit { MDC.put("existing", "value") }.get()
         val job = runBlocking(MDCContext(parent)) { poller.start(coordinator) }
         try {

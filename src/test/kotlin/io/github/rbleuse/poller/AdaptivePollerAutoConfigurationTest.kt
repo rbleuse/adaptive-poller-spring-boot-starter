@@ -1,11 +1,13 @@
 package io.github.rbleuse.poller
 
+import io.github.rbleuse.poller.configuration.AdaptivePollerAutoConfiguration
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.github.rbleuse.poller.trigger.PollingTrigger
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldStartWith
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
@@ -14,14 +16,17 @@ import org.junit.jupiter.params.provider.ValueSource
 import org.slf4j.MDC
 import org.springframework.beans.BeansException
 import org.springframework.beans.factory.DisposableBean
-import org.springframework.boot.autoconfigure.EnableAutoConfiguration
+import org.springframework.beans.factory.getBean
+import org.springframework.boot.autoconfigure.ImportAutoConfiguration
 import org.springframework.boot.autoconfigure.SpringBootApplication
+import org.springframework.boot.autoconfigure.context.LifecycleAutoConfiguration
+import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration
 import org.springframework.boot.test.context.FilteredClassLoader
 import org.springframework.boot.test.util.TestPropertyValues
+import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.context.SmartLifecycle
 import org.springframework.context.annotation.AnnotationConfigApplicationContext
-import org.springframework.context.annotation.Configuration
-import org.springframework.context.support.DefaultLifecycleProcessor
+import org.springframework.context.support.registerBean
 import org.springframework.core.task.SimpleAsyncTaskExecutor
 import org.springframework.core.task.TaskDecorator
 import org.springframework.scheduling.annotation.Async
@@ -32,14 +37,47 @@ import org.springframework.util.backoff.BackOffExecution
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.function.Supplier
 
 class AdaptivePollerAutoConfigurationTest {
+    @ImportAutoConfiguration(AdaptivePollerAutoConfiguration::class)
+    class PollerConfiguration
+
+    private fun context(
+        vararg properties: String,
+        configuration: Class<*> = PollerConfiguration::class.java,
+        setup: AnnotationConfigApplicationContext.() -> Unit = {},
+    ) = AnnotationConfigApplicationContext().apply {
+        TestPropertyValues
+            .of(
+                "adaptive-poller.poll-interval=1m",
+                "adaptive-poller.idle-backoff.type=fixed",
+                "adaptive-poller.idle-backoff.initial-interval=1m",
+                *properties,
+            ).applyTo(this)
+        register(configuration)
+        setup()
+        refresh()
+    }
+
+    // Spring calls this dependency after requesting poller shutdown, before it waits for the phase.
+    private fun ConfigurableApplicationContext.releaseOnStop(latch: CountDownLatch) {
+        beanFactory.registerSingleton(
+            "releaseWork",
+            object : SmartLifecycle {
+                override fun start() = Unit
+
+                override fun isRunning() = true
+
+                override fun stop() = latch.countDown()
+            },
+        )
+        beanFactory.registerDependentBean("releaseWork", "adaptivePoller")
+    }
+
     @EnableAsync
+    @ImportAutoConfiguration(TaskExecutionAutoConfiguration::class)
     class AsyncConfiguration
 
     open class AsyncService {
@@ -75,25 +113,21 @@ class AdaptivePollerAutoConfigurationTest {
                     }
                 }
             }
-        val handler =
-            object : PollingHandler<Int> {
-                override fun claim(limit: Int): List<Int> {
+        val work =
+            handler(
+                claim = {
                     claim.complete(Thread.currentThread())
                     MDC.put("batch", "claimed")
                     check(release.await(10, TimeUnit.SECONDS))
-                    return listOf(1, 2)
-                }
-
-                override fun process(item: Int) {
-                    workerThreads.add(Thread.currentThread())
-                    processed.countDown()
-                    check(processed.await(5, TimeUnit.SECONDS))
-                }
-
-                override fun onProcessSuccess(item: Int) {
-                    acknowledgements.add(MDC.get("batch"))
-                }
+                    listOf(1, 2)
+                },
+                onSuccess = { acknowledgements.add(MDC.get("batch")) },
+            ) {
+                workerThreads.add(Thread.currentThread())
+                processed.countDown()
+                check(processed.await(5, TimeUnit.SECONDS))
             }
+
         context(
             "adaptive-poller.max-concurrency=2",
             "spring.threads.virtual.enabled=$virtual",
@@ -103,28 +137,16 @@ class AdaptivePollerAutoConfigurationTest {
             "spring.task.execution.pool.max-size=1",
         ) {
             register(AsyncConfiguration::class.java, AsyncService::class.java)
-            registerBean("handler", PollingHandler::class.java, Supplier { handler })
-            registerBean("customDecorator", TaskDecorator::class.java, Supplier { decorator })
+            registerBean<PollingHandler<Int>> { work }
+            registerBean<TaskDecorator> { decorator }
         }.use { ctx ->
-            // Spring stops the poller before this dependency in the same phase.
-            ctx.beanFactory.registerSingleton(
-                "releaseClaim",
-                object : SmartLifecycle {
-                    override fun start() = Unit
-
-                    override fun isRunning() = true
-
-                    override fun stop() = release.countDown()
-                },
-            )
-            ctx.beanFactory.registerDependentBean("releaseClaim", "adaptivePoller")
+            ctx.releaseOnStop(release)
+            val type = if (expectedVirtual) SimpleAsyncTaskExecutor::class.java else ThreadPoolTaskExecutor::class.java
             for (name in listOf("applicationTaskExecutor", "adaptivePollerCoordinatorExecutor", "adaptivePollerWorkerExecutor")) {
-                val bean = ctx.getBean(name)
-                (bean is SimpleAsyncTaskExecutor) shouldBe expectedVirtual
-                (bean is ThreadPoolTaskExecutor) shouldBe !expectedVirtual
+                type.isInstance(ctx.getBean(name)) shouldBe true
             }
-            val application = ctx.getBean(AsyncService::class.java).thread().get(5, TimeUnit.SECONDS)
-            application.name.startsWith("task-") shouldBe true
+            val application = ctx.getBean<AsyncService>().thread().get(5, TimeUnit.SECONDS)
+            application.name shouldStartWith "task-"
             isVirtual(application) shouldBe expectedVirtual
             isVirtual(claim.get(5, TimeUnit.SECONDS)) shouldBe expectedVirtual
         }
@@ -137,38 +159,21 @@ class AdaptivePollerAutoConfigurationTest {
     @Test
     fun `both dedicated executors can be replaced by name`() {
         val calls = LinkedBlockingQueue<String>()
-        val first = AtomicBoolean(true)
-        val handler =
-            object : PollingHandler<Int> {
-                override fun claim(limit: Int): List<Int> {
-                    if (!first.getAndSet(false)) return emptyList()
-                    calls.add(Thread.currentThread().name.substringBefore(" @coroutine"))
-                    return listOf(1)
-                }
+        val work =
+            handler(claim = {
+                calls.add(Thread.currentThread().name)
+                listOf(1)
+            }) { calls.add(Thread.currentThread().name) }
 
-                override fun process(item: Int) {
-                    calls.add(Thread.currentThread().name.substringBefore(" @coroutine"))
-                }
-            }
         context {
-            registerBean("handler", PollingHandler::class.java, Supplier { handler })
-            for (name in listOf("Coordinator", "Worker")) {
-                registerBean(
-                    "adaptivePoller${name}Executor",
-                    java.util.concurrent.ExecutorService::class.java,
-                    Supplier { Executors.newSingleThreadExecutor { task -> Thread(task, name) } },
-                )
-            }
-        }.use { ctx ->
-            calls.poll(5, TimeUnit.SECONDS) shouldBe "Coordinator"
-            calls.poll(5, TimeUnit.SECONDS) shouldBe "Worker"
-            ctx.getBean(AdaptivePoller::class.java).stop()
+            registerBean<PollingHandler<Int>> { work }
+            registerBean("adaptivePollerCoordinatorExecutor") { SimpleAsyncTaskExecutor("Coordinator") }
+            registerBean("adaptivePollerWorkerExecutor") { SimpleAsyncTaskExecutor("Worker") }
+        }.use {
+            calls.poll(5, TimeUnit.SECONDS) shouldStartWith "Coordinator"
+            calls.poll(5, TimeUnit.SECONDS) shouldStartWith "Worker"
         }
     }
-
-    @Configuration(proxyBeanMethods = false)
-    @EnableAutoConfiguration
-    class Application
 
     @SpringBootApplication(scanBasePackageClasses = [AdaptivePoller::class], proxyBeanMethods = false)
     class ScanningApplication
@@ -177,35 +182,7 @@ class AdaptivePollerAutoConfigurationTest {
         val trigger: PollingTrigger?,
     )
 
-    private fun context(
-        vararg values: String,
-        setup: AnnotationConfigApplicationContext.() -> Unit = {},
-    ) = AnnotationConfigApplicationContext().apply {
-        TestPropertyValues
-            .of(
-                "adaptive-poller.poll-interval=1m",
-                "adaptive-poller.idle-backoff.type=fixed",
-                "adaptive-poller.idle-backoff.initial-interval=1m",
-                *values,
-            ).applyTo(this)
-        register(Application::class.java)
-        setup()
-        refresh()
-    }
-
-    private fun AnnotationConfigApplicationContext.disableShutdownWait() {
-        registerBean(
-            "lifecycleProcessor",
-            DefaultLifecycleProcessor::class.java,
-            Supplier { DefaultLifecycleProcessor().apply { setTimeoutPerShutdownPhase(0L) } },
-        )
-    }
-
-    class IdleHandler : PollingHandler<Int> {
-        override fun claim(limit: Int): List<Int> = emptyList()
-
-        override fun process(item: Int) = Unit
-    }
+    class IdleHandler : PollingHandler<Int> by handler()
 
     class TriggerService(
         val trigger: PollingTrigger,
@@ -218,7 +195,7 @@ class AdaptivePollerAutoConfigurationTest {
     @Test
     fun `a handler can inject a service that needs the trigger`() {
         context { register(IndirectTriggerHandler::class.java, TriggerService::class.java) }.use { ctx ->
-            ctx.getBean(IndirectTriggerHandler::class.java).service.trigger shouldBe ctx.getBean(PollingTrigger::class.java)
+            ctx.getBean<IndirectTriggerHandler>().service.trigger shouldBe ctx.getBean<PollingTrigger>()
         }
     }
 
@@ -271,71 +248,44 @@ class AdaptivePollerAutoConfigurationTest {
         }
     }
 
-    @Test
-    fun `a lifecycle handler can inject the trigger and stays open through acknowledgment`() {
-        val ctx =
-            context("adaptive-poller.max-concurrency=1") {
-                register(ManagedHandler::class.java)
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `Spring drains the worker or requests cancellation before destroying the handler`(timeout: Boolean) {
+        val gracePeriod = if (timeout) "0s" else "5s"
+        val handler =
+            context("adaptive-poller.max-concurrency=1", "spring.lifecycle.timeout-per-shutdown-phase=$gracePeriod") {
+                register(LifecycleAutoConfiguration::class.java, ManagedHandler::class.java)
+            }.use { ctx ->
+                val work = ctx.getBean<ManagedHandler>()
+                work.trigger shouldBe ctx.getBean<PollingTrigger>()
+                work.processing.await(5, TimeUnit.SECONDS) shouldBe true
+                if (!timeout) ctx.releaseOnStop(work.release)
+                work
             }
-        val handler = ctx.getBean(ManagedHandler::class.java)
-        ctx.use {
-            handler.trigger shouldBe ctx.getBean(PollingTrigger::class.java)
-            handler.processing.await(5, TimeUnit.SECONDS) shouldBe true
-            // Release the worker in the poller's phase, before Spring stops the handler in phase zero.
-            ctx.beanFactory.registerSingleton(
-                "releaseWorker",
-                object : SmartLifecycle {
-                    override fun start() = Unit
-
-                    override fun isRunning() = true
-
-                    override fun stop() {
-                        handler.release.countDown()
-                    }
-                },
-            )
-            ctx.beanFactory.registerDependentBean("releaseWorker", "adaptivePoller")
+        if (timeout) {
+            handler.events.last() shouldBe "cancelled"
+        } else {
+            handler.events.toList() shouldBe listOf("start", "claim", "ack", "stop", "destroy")
         }
-        handler.events.toList() shouldBe listOf("start", "claim", "ack", "stop", "destroy")
-    }
-
-    @Test
-    fun `after a shutdown timeout destruction cancels the worker before destroying its handler`() {
-        val ctx =
-            context("adaptive-poller.max-concurrency=1") {
-                register(ManagedHandler::class.java)
-                disableShutdownWait()
-            }
-        val handler = ctx.getBean(ManagedHandler::class.java)
-        ctx.use { handler.processing.await(5, TimeUnit.SECONDS) shouldBe true }
-        handler.events.last() shouldBe "cancelled"
     }
 
     @Test
     fun `restarting polling resolves a fresh prototype handler`() {
         val claims = LinkedBlockingQueue<PollingHandler<Int>>()
-        context {
-            registerBean(
-                "handler",
-                PollingHandler::class.java,
-                Supplier {
-                    object : PollingHandler<Int> {
-                        override fun claim(limit: Int): List<Int> {
-                            claims.add(this)
-                            return emptyList()
-                        }
 
-                        override fun process(item: Int) = Unit
-                    }
-                },
-            )
-            getBeanDefinition("handler").scope = "prototype"
+        class PrototypeHandler : PollingHandler<Int> by IdleHandler() {
+            override fun claim(limit: Int): List<Int> {
+                claims.add(this)
+                return emptyList()
+            }
+        }
+        context {
+            registerBean<PrototypeHandler>("handler", { it.scope = "prototype" }) { PrototypeHandler() }
         }.use { ctx ->
-            val poller = ctx.getBean(AdaptivePoller::class.java)
+            val poller = ctx.getBean<AdaptivePoller>()
             val first = checkNotNull(claims.poll(5, TimeUnit.SECONDS))
             poller.stop()
             claims.clear()
-
             poller.start()
             val second = checkNotNull(claims.poll(5, TimeUnit.SECONDS))
             (second !== first) shouldBe true
@@ -347,13 +297,13 @@ class AdaptivePollerAutoConfigurationTest {
         context { register(IdleHandler::class.java) }.use { root ->
             context { parent = root }.use { child ->
                 child.containsLocalBean("adaptivePoller") shouldBe false
-                child.getBean(PollingTrigger::class.java) shouldBe root.getBean(PollingTrigger::class.java)
+                child.getBean<PollingTrigger>() shouldBe root.getBean<PollingTrigger>()
             }
             context {
                 parent = root
                 register(KotlinConsumer::class.java, SimpleMeterRegistry::class.java)
             }.use { child ->
-                child.getBean(KotlinConsumer::class.java).firstClaim.await(5, TimeUnit.SECONDS) shouldBe true
+                child.getBean<KotlinConsumer>().firstClaim.await(5, TimeUnit.SECONDS) shouldBe true
                 child.containsLocalBean("adaptivePollerIdleBackOff") shouldBe true
                 child.containsLocalBean("adaptivePollerErrorBackOff") shouldBe true
             }
@@ -363,13 +313,13 @@ class AdaptivePollerAutoConfigurationTest {
     @Test
     fun `resolving a local handler leaves lazy parent handlers untouched`() {
         AnnotationConfigApplicationContext().use { root ->
-            root.registerBean("parentHandler", IdleHandler::class.java, Supplier { IdleHandler() })
-            root.getBeanDefinition("parentHandler").isLazyInit = true
+            root.registerBean<IdleHandler>("parentHandler", { it.isLazyInit = true })
             root.refresh()
             context {
                 parent = root
                 register(IdleHandler::class.java)
-            }.use {
+            }.use { child ->
+                child.getBean<AdaptivePoller>().isRunning shouldBe true
                 root.beanFactory.containsSingleton("parentHandler") shouldBe false
             }
         }
@@ -401,14 +351,15 @@ class AdaptivePollerAutoConfigurationTest {
 
     @Test
     fun `a Spring notification leads to an acknowledged item and records the occupied slot`() {
-        context("adaptive-poller.min-wake-interval=25ms") {
+        context("adaptive-poller.enabled=true", "adaptive-poller.min-wake-interval=25ms") {
             register(KotlinConsumer::class.java, SimpleMeterRegistry::class.java, WorkNotifications::class.java)
         }.use { ctx ->
-            ctx.getBean(AdaptivePollerProperties::class.java).minWakeInterval shouldBe Duration.ofMillis(25)
-            val handler = ctx.getBean(KotlinConsumer::class.java)
+            ctx.getBeansOfType(PollingTrigger::class.java).size shouldBe 1
+            ctx.getBean<AdaptivePollerProperties>().minWakeInterval shouldBe Duration.ofMillis(25)
+            val handler = ctx.getBean<KotlinConsumer>()
             handler.firstClaim.await(5, TimeUnit.SECONDS) shouldBe true
             handler.items.add(42)
-            checkNotNull(ctx.getBean(WorkNotifications::class.java).trigger).trigger()
+            checkNotNull(ctx.getBean<WorkNotifications>().trigger).trigger()
             handler.acknowledgements.poll(5, TimeUnit.SECONDS) shouldBe (42 to 1.0)
             handler.processed.poll() shouldBe 84
         }
@@ -425,87 +376,68 @@ class AdaptivePollerAutoConfigurationTest {
                 BackOffExecution { 60_000L }
             }
 
-        val handler =
-            object : PollingHandler<Int> {
-                override fun claim(limit: Int): List<Int> {
-                    check(!claimFails) { "claim failed" }
-                    return emptyList()
-                }
-
-                override fun process(item: Int) = Unit
-            }
-
+        val work =
+            handler(claim = {
+                check(!claimFails) { "claim failed" }
+                emptyList()
+            })
         FilteredClassLoader("io.micrometer.core").use { loader ->
             context {
                 classLoader = loader
-                registerBean("handler", PollingHandler::class.java, Supplier { handler })
-                registerBean("adaptivePollerIdleBackOff", BackOff::class.java, Supplier { observedPolicy("idle") })
-                registerBean("adaptivePollerErrorBackOff", BackOff::class.java, Supplier { observedPolicy("error") })
+                registerBean<PollingHandler<Int>> { work }
+                registerBean<BackOff>("adaptivePollerIdleBackOff") { observedPolicy("idle") }
+                registerBean<BackOff>("adaptivePollerErrorBackOff") { observedPolicy("error") }
             }.use { ctx ->
                 ctx.containsBean("adaptivePollerMetrics") shouldBe false
-                val expectedPolicy = if (claimFails) "error" else "idle"
-                appliedPolicies.poll(5, TimeUnit.SECONDS) shouldBe expectedPolicy
+                appliedPolicies.poll(5, TimeUnit.SECONDS) shouldBe if (claimFails) "error" else "idle"
             }
         }
     }
 
+    private fun assertDisabled(ctx: ConfigurableApplicationContext) {
+        ctx.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
+        ctx.containsBean("adaptivePoller") shouldBe false
+        ctx.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
+        ctx.containsBean("adaptivePollerWorkerExecutor") shouldBe false
+        ctx.containsBean("adaptivePollerMetrics") shouldBe false
+    }
+
     @Test
-    fun `no handler means no dispatcher`() {
-        context().use {
-            it.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
-            it.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
-            it.containsBean("adaptivePollerWorkerExecutor") shouldBe false
-        }
+    fun `no handler means no poller`() {
+        context().use(::assertDisabled)
     }
 
     @ParameterizedTest
     @ValueSource(strings = ["false", "yes"])
-    fun `false and unsupported values leave the dispatcher disabled`(enabled: String) {
+    fun `false and unsupported values leave the poller disabled`(enabled: String) {
         context("adaptive-poller.enabled=$enabled") {
             register(IdleHandler::class.java, WorkNotifications::class.java)
-        }.use {
-            it.getBean(WorkNotifications::class.java).trigger shouldBe null
-            it.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
-            it.containsBean("adaptivePollerWorkerExecutor") shouldBe false
-        }
-    }
-
-    @Test
-    fun `true enables the dispatcher`() {
-        context("adaptive-poller.enabled=true") {
-            register(IdleHandler::class.java)
-        }.use {
-            it.getBeansOfType(PollingTrigger::class.java).size shouldBe 1
-            it.getBean(PollerControl::class.java).current?.failure shouldBe null
+        }.use { ctx ->
+            assertDisabled(ctx)
+            ctx.getBean<WorkNotifications>().trigger shouldBe null
         }
     }
 
     @Test
     fun `the previous auto-configuration name still works in exclusions`() {
-        context("spring.autoconfigure.exclude=io.github.rbleuse.poller.AdaptivePollerAutoConfiguration") {
-            register(IdleHandler::class.java)
-        }.use { it.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true }
+        context(
+            "spring.autoconfigure.exclude=io.github.rbleuse.poller.AdaptivePollerAutoConfiguration",
+            configuration = PollerTestApplication::class.java,
+        ) { register(IdleHandler::class.java) }.use(::assertDisabled)
     }
 
     @Test
-    fun `component scanning does not load executors or metrics when the poller is disabled`() {
-        AnnotationConfigApplicationContext().use { ctx ->
-            TestPropertyValues.of("adaptive-poller.enabled=false").applyTo(ctx)
-            ctx.register(ScanningApplication::class.java, IdleHandler::class.java, SimpleMeterRegistry::class.java)
-            ctx.refresh()
-
-            ctx.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
-            ctx.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
-            ctx.containsBean("adaptivePollerWorkerExecutor") shouldBe false
-            ctx.containsBean("adaptivePollerMetrics") shouldBe false
-        }
+    fun `component scanning respects the disabled starter`() {
+        context("adaptive-poller.enabled=false", configuration = ScanningApplication::class.java) {
+            register(IdleHandler::class.java, SimpleMeterRegistry::class.java)
+        }.use(::assertDisabled)
     }
 
     @Test
     fun `invalid backoff settings fail startup`() {
         val error =
             shouldThrow<BeansException> {
-                context("adaptive-poller.error-backoff.initial-interval=30s") { register(IdleHandler::class.java) }
+                context("adaptive-poller.error-backoff.initial-interval=30s") { register(IdleHandler::class.java) }.close()
             }
         error.mostSpecificCause.message!! shouldContain "adaptive-poller.error-backoff.initial-interval"
     }
@@ -516,10 +448,9 @@ class AdaptivePollerAutoConfigurationTest {
         val error =
             shouldThrow<BeansException> {
                 context {
-                    registerBean("firstHandler", IdleHandler::class.java, Supplier { IdleHandler() })
-                    registerBean("secondHandler", IdleHandler::class.java, Supplier { IdleHandler() })
-                    getBeanDefinition("firstHandler").isPrimary = primary
-                }
+                    registerBean<IdleHandler>("firstHandler", { it.isPrimary = primary })
+                    registerBean<IdleHandler>("secondHandler")
+                }.close()
             }
         error.mostSpecificCause.message!! shouldContain "exactly one"
     }

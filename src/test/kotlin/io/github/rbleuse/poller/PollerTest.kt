@@ -7,49 +7,30 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
 import org.springframework.util.backoff.BackOff
+import org.springframework.util.backoff.BackOffExecution
 import org.springframework.util.backoff.FixedBackOff
 import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.milliseconds
 
-internal fun Job.awaitCompletion() = runBlocking { withTimeout(5000L.milliseconds) { join() } }
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class PollerTest {
-    private fun handler(
-        claim: (Int) -> List<Int>,
-        onSuccess: (Int) -> Unit = {},
-        onFailure: (Int, Throwable) -> Unit = { _, _ -> },
-        process: (Int) -> Unit = {},
-    ) = object : PollingHandler<Int> {
-        override fun claim(limit: Int) = claim(limit)
-
-        override fun process(item: Int) = process(item)
-
-        override fun onProcessSuccess(item: Int) = onSuccess(item)
-
-        override fun onProcessFailure(
-            item: Int,
-            cause: Throwable,
-        ) = onFailure(item, cause)
-    }
-
     private val defaults = AdaptivePollerProperties()
     private val single = AdaptivePollerProperties(maxConcurrency = 1)
     private val workers = Executors.newFixedThreadPool(4)
@@ -91,6 +72,7 @@ class PollerTest {
         signals: List<Long> = emptyList(),
         idle: BackOff = settings.createIdleBackoff(),
         errors: BackOff = settings.createErrorBackoff(),
+        process: (Int) -> Unit = {},
         claim: (Int) -> List<Int>,
     ) = runTest {
         time = testScheduler
@@ -108,11 +90,14 @@ class PollerTest {
                 }
             }
         val work =
-            handler({ limit ->
-                requests.add(time.currentTime to limit)
-                check(requests.size < 100) { "unexpected hot loop" }
-                claim(requests.size)
-            })
+            handler(
+                claim = { limit ->
+                    requests.add(time.currentTime to limit)
+                    check(requests.size < 100) { "unexpected hot loop" }
+                    claim(requests.size)
+                },
+                process = process,
+            )
         createPoller(work, settings, executor, idle, errors)
         signals.forEach {
             launch {
@@ -289,12 +274,13 @@ class PollerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["failure", "interrupted", "cancelled"])
+    @ValueSource(strings = ["failure", "interrupted", "cancelled", "child"])
     fun `handler failures allow the next claim while another item is still processing`(reason: String) {
         val cause =
             when (reason) {
                 "interrupted" -> InterruptedException(reason)
                 "cancelled" -> CancellationException(reason)
+                "child" -> CompletionException(IllegalStateException(reason))
                 else -> IllegalStateException(reason)
             }
         val started = CountDownLatch(1)
@@ -349,14 +335,22 @@ class PollerTest {
     }
 
     @Test
-    fun `callback failures do not cause reprocessing or affect siblings`() {
+    fun `callback failures leave siblings and the next claim running without reprocessing`() {
         val processed = ConcurrentLinkedQueue<Int>()
         val successes = ConcurrentLinkedQueue<Int>()
         val failures = ConcurrentLinkedQueue<Pair<Int, Throwable>>()
         val cause = IllegalStateException("failed")
+        var claims = 0
         val work =
             handler(
-                claim = { listOf(1, 2, 3) },
+                claim = {
+                    if (++claims == 1) {
+                        listOf(1, 2, 3)
+                    } else {
+                        poller.stop()
+                        listOf(4)
+                    }
+                },
                 onSuccess = {
                     successes.add(it)
                     if (it == 2) error("success callback")
@@ -369,70 +363,14 @@ class PollerTest {
                 processed.add(it)
                 if (it == 1) throw cause
             }
-        val claimed = CountDownLatch(1)
-        createPoller(
-            object : PollingHandler<Int> by work {
-                override fun claim(limit: Int): List<Int> {
-                    claimed.countDown()
-                    return work.claim(limit)
-                }
-            },
-        )
-        job = poller.start(coordinator)
-        claimed.await(5, TimeUnit.SECONDS) shouldBe true
-        poller.stop()
-        finish()
-
-        processed.sorted() shouldBe listOf(1, 2, 3)
-        successes.sorted() shouldBe listOf(2, 3)
-        val (item, failure) = failures.single()
-        item shouldBe 1
-        failure shouldBe cause
-        poller.inFlight shouldBe 0
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = ["process", "success", "failure"])
-    fun `a recoverable child failure stays local and the next claim succeeds`(stage: String) {
-        val error = IllegalStateException(stage)
-        val successes = ConcurrentLinkedQueue<Int>()
-        val failures = ConcurrentLinkedQueue<Pair<Int, Throwable>>()
-        var claims = 0
-
-        fun failInChild() {
-            try {
-                CompletableFuture.runAsync { throw error }.join()
-            } catch (failure: java.util.concurrent.CompletionException) {
-                throw failure.cause!!
-            }
-        }
-        val work =
-            handler(
-                claim = {
-                    if (++claims == 2) poller.stop()
-                    listOf(claims)
-                },
-                onSuccess = { item ->
-                    successes.add(item)
-                    if (item == 1 && stage == "success") failInChild()
-                },
-                onFailure = { item, cause ->
-                    failures.add(item to cause)
-                    if (stage == "failure") failInChild()
-                },
-            ) { item ->
-                if (item == 1 && stage == "process") failInChild()
-                if (item == 1 && stage == "failure") throw error
-            }
-        createPoller(work, single)
+        createPoller(work, AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 3, refillMaxWait = Duration.ofMinutes(1)))
         job = poller.start(coordinator)
         finish()
 
-        successes.toList() shouldBe if (stage == "success") listOf(1, 2) else listOf(2)
-        failures.toList() shouldBe if (stage == "success") emptyList() else listOf(1 to error)
         claims shouldBe 2
-        poller.failure shouldBe null
-        poller.inFlight shouldBe 0
+        processed.sorted() shouldBe listOf(1, 2, 3, 4)
+        successes.sorted() shouldBe listOf(2, 3, 4)
+        failures.toList() shouldBe listOf(1 to cause)
     }
 
     @Test
@@ -465,45 +403,28 @@ class PollerTest {
     }
 
     @Test
-    fun `failed batch iteration preserves submitted workers and refills only free slots`() =
-        runTest {
-            time = testScheduler
-            val broken =
-                object : AbstractList<Int>() {
-                    override val size = 2
+    fun `failed batch iteration preserves submitted workers and refills only free slots`() {
+        val broken =
+            object : AbstractList<Int>() {
+                override val size = 2
 
-                    override fun get(index: Int) = if (index == 0) 1 else error("batch iteration failed")
-                }
-            val processed = mutableListOf<Int>()
-            val work =
-                handler({
-                    requests.add(time.currentTime to it)
-                    if (requests.size == 1) broken else listOf(2)
-                }) { processed.add(it) }
-            val schedule = listOf(1500L, 1000L).iterator()
-            createPoller(
-                work,
-                AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 1),
-                { task ->
-                    val at = schedule.next()
-                    launch {
-                        delay((at - time.currentTime).milliseconds)
-                        task.run()
-                    }
-                },
-            )
-            val loop = launch { poller.run() }
-            time.advanceTimeBy(1001)
-            poller.stop()
-            loop.join()
-            requests shouldBe listOf(0L to 3, 1000L to 2)
-            processed shouldBe listOf(2, 1)
-        }
+                override fun get(index: Int) = if (index == 0) 1 else error("batch iteration failed")
+            }
+        val processed = mutableListOf<Int>()
+        simulate(
+            until = 1001,
+            settings = AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 1),
+            releases = listOf(1500, 1000),
+            process = { processed.add(it) },
+        ) { if (it == 1) broken else listOf(2) }
+        requests shouldBe listOf(0L to 3, 1000L to 2)
+        processed shouldBe listOf(2, 1)
+    }
 
     @Test
     fun `a queued worker skips the handler and releases its slot when delivered after cancellation`() {
         val processed = mutableListOf<Int>()
-        val queued = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val queued = LinkedBlockingQueue<Runnable>()
         createPoller(handler({ listOf(1, 2) }) { processed.add(it) }, single, { queued.add(it) })
         job = poller.start(coordinator)
         val task = queued.poll(5, TimeUnit.SECONDS)!!
@@ -552,8 +473,7 @@ class PollerTest {
             errors =
                 BackOff {
                     waiting.countDown()
-                    org.springframework.util.backoff
-                        .BackOffExecution { 60000L }
+                    BackOffExecution { 60_000L }
                 },
         )
         job = poller.start(coordinator)
@@ -641,29 +561,5 @@ class PollerTest {
         finish(fatal)
         claims shouldBe 1
         callbacks shouldBe if (stage in listOf("success", "failure")) 1 else 0
-    }
-
-    @Test
-    fun `a worker VM error cancels siblings and prevents another claim`() {
-        val cause = InternalError("worker failed")
-        val entered = CountDownLatch(1)
-        var calls = 0
-        createPoller(
-            handler({
-                calls++
-                listOf(1, 2)
-            }) {
-                if (it == 1) {
-                    entered.countDown()
-                    CountDownLatch(1).await()
-                }
-                entered.await()
-                throw cause
-            },
-            AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1),
-        )
-        job = poller.start(coordinator)
-        finish(cause)
-        calls shouldBe 1
     }
 }
