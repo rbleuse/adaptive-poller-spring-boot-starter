@@ -17,6 +17,7 @@ import org.slf4j.MDC
 import org.springframework.beans.BeansException
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.getBean
+import org.springframework.beans.factory.support.BeanDefinitionOverrideException
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.autoconfigure.context.LifecycleAutoConfiguration
@@ -156,23 +157,26 @@ class AdaptivePollerAutoConfigurationTest {
         List(4) { restored.poll(5, TimeUnit.SECONDS) } shouldBe List(4) { "outer" }
     }
 
-    @Test
-    fun `both dedicated executors can be replaced by name`() {
-        val calls = LinkedBlockingQueue<String>()
-        val work =
-            handler(claim = {
-                calls.add(Thread.currentThread().name)
-                listOf(1)
-            }) { calls.add(Thread.currentThread().name) }
-
-        context {
-            registerBean<PollingHandler<Int>> { work }
-            registerBean("adaptivePollerCoordinatorExecutor") { SimpleAsyncTaskExecutor("Coordinator") }
-            registerBean("adaptivePollerWorkerExecutor") { SimpleAsyncTaskExecutor("Worker") }
-        }.use {
-            calls.poll(5, TimeUnit.SECONDS) shouldStartWith "Coordinator"
-            calls.poll(5, TimeUnit.SECONDS) shouldStartWith "Worker"
-        }
+    @ParameterizedTest
+    @CsvSource(
+        "adaptivePollerCoordinatorExecutor,false",
+        "adaptivePollerCoordinatorExecutor,true",
+        "adaptivePollerWorkerExecutor,false",
+        "adaptivePollerWorkerExecutor,true",
+    )
+    fun `poller executor names are reserved with Boot defaults`(
+        name: String,
+        virtual: Boolean,
+    ) {
+        val conflict =
+            shouldThrow<BeanDefinitionOverrideException> {
+                context("spring.threads.virtual.enabled=$virtual") {
+                    setAllowBeanDefinitionOverriding(false)
+                    register(IdleHandler::class.java)
+                    registerBean(name) { SimpleAsyncTaskExecutor("custom-") }
+                }.close()
+            }
+        conflict.beanName shouldBe name
     }
 
     @SpringBootApplication(scanBasePackageClasses = [AdaptivePoller::class], proxyBeanMethods = false)

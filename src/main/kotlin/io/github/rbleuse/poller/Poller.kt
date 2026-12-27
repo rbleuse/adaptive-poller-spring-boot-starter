@@ -28,7 +28,7 @@ internal class Poller<T : Any>(
     private val properties: AdaptivePollerProperties,
     idleBackoff: BackOff,
     errorBackoff: BackOff,
-    workers: Executor,
+    private val workers: Executor,
     private val onFailure: (Throwable) -> Unit = {},
 ) {
     private companion object {
@@ -47,7 +47,6 @@ internal class Poller<T : Any>(
     private val idle = BackoffSequence(idleBackoff, interval)
     private val errors = BackoffSequence(errorBackoff, interval)
 
-    private val workerDispatcher = workers.asCoroutineDispatcher()
     val failure: Throwable? get() = state.value.failure
     val inFlight: Int get() = properties.maxConcurrency - state.value.free
 
@@ -57,18 +56,21 @@ internal class Poller<T : Any>(
 
     fun start(coordinator: Executor): Job {
         val scope = CoroutineScope(MDCContext())
-        // A rejected timeout continuation can otherwise resume on the dispatcher's fallback thread.
-        val dispatcher =
-            Executor { task ->
-                try {
-                    coordinator.execute(task)
-                } catch (cause: RejectedExecutionException) {
-                    if (!state.value.stopped) scope.fail(cause)
-                    throw cause
-                }
-            }.asCoroutineDispatcher()
-        return scope.launch(dispatcher) { run() }
+        return scope.launch(scope.dispatcher(coordinator, isCoordinator = true)) { run() }
     }
+
+    // The coroutine dispatcher only completes rejected continuations for RejectedExecutionException.
+    private fun CoroutineScope.dispatcher(
+        executor: Executor,
+        isCoordinator: Boolean,
+    ) = Executor { task ->
+        try {
+            executor.execute(task)
+        } catch (cause: Throwable) {
+            if (!state.value.stopped && (isCoordinator || cause !is RejectedExecutionException)) fail(cause)
+            throw (cause as? RejectedExecutionException ?: RejectedExecutionException(cause))
+        }
+    }.asCoroutineDispatcher()
 
     suspend fun run() =
         coroutineScope {
@@ -142,7 +144,7 @@ internal class Poller<T : Any>(
     ) {
         if (items.isEmpty()) return pause(idle.next())
         idle.reset()
-        val workerContext = workerDispatcher + logContext
+        val workerContext = dispatcher(workers, isCoordinator = false) + logContext
         // A graceful shutdown drains the entire accepted batch, even if it exceeds capacity.
         for (item in items) {
             ensureActive()

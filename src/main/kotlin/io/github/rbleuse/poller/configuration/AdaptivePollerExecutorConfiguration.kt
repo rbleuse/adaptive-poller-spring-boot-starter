@@ -1,9 +1,7 @@
 package io.github.rbleuse.poller.configuration
 
 import org.springframework.beans.factory.ObjectProvider
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnThreading
-import org.springframework.boot.autoconfigure.condition.SearchStrategy
 import org.springframework.boot.task.SimpleAsyncTaskExecutorBuilder
 import org.springframework.boot.task.ThreadPoolTaskExecutorBuilder
 import org.springframework.boot.thread.Threading
@@ -17,13 +15,11 @@ internal const val WORKER_EXECUTOR_BEAN_NAME = "adaptivePollerWorkerExecutor"
 // Import only through the starter so component scanning respects the poller's conditions.
 internal class AdaptivePollerExecutorConfiguration {
     @Bean(COORDINATOR_EXECUTOR_BEAN_NAME, defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [COORDINATOR_EXECUTOR_BEAN_NAME], search = SearchStrategy.CURRENT)
     @ConditionalOnThreading(Threading.PLATFORM)
     internal fun platformCoordinator(builder: ObjectProvider<ThreadPoolTaskExecutorBuilder>) =
         pool(builder, 1, "adaptive-poller-coordinator-")
 
     @Bean(WORKER_EXECUTOR_BEAN_NAME, defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [WORKER_EXECUTOR_BEAN_NAME], search = SearchStrategy.CURRENT)
     @ConditionalOnThreading(Threading.PLATFORM)
     internal fun platformWorkers(
         builder: ObjectProvider<ThreadPoolTaskExecutorBuilder>,
@@ -45,13 +41,11 @@ internal class AdaptivePollerExecutorConfiguration {
             .build()
 
     @Bean(COORDINATOR_EXECUTOR_BEAN_NAME, defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [COORDINATOR_EXECUTOR_BEAN_NAME], search = SearchStrategy.CURRENT)
     @ConditionalOnThreading(Threading.VIRTUAL)
     internal fun virtualCoordinator(builder: ObjectProvider<SimpleAsyncTaskExecutorBuilder>) =
         virtual(builder, "adaptive-poller-coordinator-")
 
     @Bean(WORKER_EXECUTOR_BEAN_NAME, defaultCandidate = false)
-    @ConditionalOnMissingBean(name = [WORKER_EXECUTOR_BEAN_NAME], search = SearchStrategy.CURRENT)
     @ConditionalOnThreading(Threading.VIRTUAL)
     internal fun virtualWorkers(builder: ObjectProvider<SimpleAsyncTaskExecutorBuilder>) = virtual(builder, "adaptive-poller-worker-")
 

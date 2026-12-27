@@ -59,6 +59,7 @@ class AdaptivePollerTest {
         handler: PollingHandler<Int>,
         properties: AdaptivePollerProperties = AdaptivePollerProperties(),
         executor: Executor = coordinator,
+        workerExecutor: Executor = workers,
     ) = AdaptivePoller(
         { handler },
         control,
@@ -66,7 +67,7 @@ class AdaptivePollerTest {
         properties.createIdleBackoff(),
         properties.createErrorBackoff(),
         executor,
-        workers,
+        workerExecutor,
         context,
     ).also { lifecycle = it }
 
@@ -228,6 +229,34 @@ class AdaptivePollerTest {
         claims shouldBe 0
         poller.isRunning shouldBe false
         failures.isEmpty() shouldBe true
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [true, false])
+    fun `a task decoration failure stops the run and releases all slots`(failWorker: Boolean) {
+        val cause = IllegalStateException("task decoration")
+        val failResume = AtomicBoolean()
+        val poller =
+            createPoller(
+                handler(claim = { if (failWorker) listOf(1) else emptyList() }),
+                executor =
+                    Executor {
+                        if (failResume.get()) throw cause
+                        coordinator.execute(it)
+                    },
+                workerExecutor = Executor { throw cause },
+            )
+        poller.start()
+        if (!failWorker) {
+            coordinator.submit {}.get(5, TimeUnit.SECONDS)
+            failResume.set(true)
+            control.trigger()
+        }
+        published.await(5, TimeUnit.SECONDS) shouldBe true
+        poller.job!!.awaitCompletion()
+        failures.toList() shouldBe listOf(cause)
+        poller.inFlight shouldBe 0
+        poller.isRunning shouldBe false
     }
 
     @ParameterizedTest

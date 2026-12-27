@@ -12,10 +12,6 @@ The public contract is synchronous. Java and Kotlin handlers can block while the
 | Admission, refill, idle and error delays, fatal error classification | Poller |
 | Reservations, client timeouts, retries, MDC keys and any work spawned by a handler | Application |
 
-### What changed
-
-The executor-only implementation at `1fa13ed` coordinated waits with a lock, a condition and `PollClock`. It also tracked tasks and restored MDC manually. The hybrid reuses the timing rules from `main` at `743c130` and delegates those mechanisms to coroutines. Tests advance virtual time through the same waits used in production.
-
 ### How the dispatchers work
 
 - Spring owns both executors. The poller adapts them with `asCoroutineDispatcher()`. The coordinator launches once and suspends while waiting for capacity, a signal or a deadline. The executor can run another task during that wait. A platform pool can keep an idle thread alive.
@@ -23,9 +19,28 @@ The executor-only implementation at `1fa13ed` coordinated waits with a lock, a c
 - The poller checks its own job after each handler call. A client can throw `CancellationException` or `InterruptedException` while the job is active. The coordinator retries a failed claim after backoff. A worker reports a failed item to `onProcessFailure` with the original cause. Both paths leave other workers running.
 - Spring's `stop(callback)` registers a completion handler. The only production `runBlocking` bridges the synchronous `stop()` to `job.join()`, outside the lifecycle lock.
 - Normal shutdown closes admission and waits for children. Destruction cancels the parent job and `runInterruptible` requests interruption. A handler that ignores interruption can outlive Spring's grace period. A late return skips its callback. Applications need bounded I/O and recoverable leases.
-- The first fatal failure cancels siblings and publishes `BROKEN` by default, even while another worker is unwinding. A handler that never returns can still stall the loop without a fatal error. See [probe configuration](../README.md#liveness-and-kubernetes).
+- The first fatal failure cancels siblings and publishes `BROKEN` by default, even while another worker is unwinding. A handler that never returns can still stall the loop without a fatal error. See [probe configuration](#kubernetes-probe).
 
-See the [local performance measurements](benchmark/README.md) for throughput, latency and resource use.
+## Configuration
+
+The starter is enabled by default. Set `adaptive-poller.enabled` to `false` to disable it or `true` to enable it explicitly. These are the supported values.
+
+| Property under `adaptive-poller` | Default | Effect |
+| --- | --- | --- |
+| `liveness.enabled` | `true` | Set Spring Boot liveness to `BROKEN` if the poller fails unexpectedly. |
+| `max-concurrency` | `100` | Maximum simultaneous items per poller, including their callbacks. |
+| `refill-threshold` | Smaller of `10` and `max-concurrency` | Free slots needed to refill immediately. Must be between `1` and `max-concurrency`. |
+| `refill-max-wait` | `100ms` | Maximum wait for the refill threshold once a slot is free. Use `0ms` to refill as soon as capacity is available. |
+| `poll-interval` | `1s` | Wait after a partial batch and fallback delay for a custom backoff. |
+| `min-wake-interval` | `0ms` | Initial part of an empty or partial wait during which signals are grouped. |
+| `idle-backoff` | Exponential, `1s` to `10s`, multiplier `2.0` | Delay after an empty claim. A nonempty claim or a consumed signal resets the sequence. |
+| `error-backoff` | Exponential, `1s` to `10s`, multiplier `2.0` | Delay after a recoverable claim failure. A successful claim resets the sequence, even when it returns no items. |
+
+Both backoff policies accept `type` values `fixed`, `linear`, and `exponential`. All use `initial-interval` (default `1s`). Linear adds `increment` (default `1s`) per step. Exponential applies `multiplier` (default `2.0`). Both growing policies cap the delay at `max-interval` (default `10s`).
+
+Durations used by the poller must be at least `1ms` and fit in a signed 64-bit millisecond count. `refill-max-wait` and `min-wake-interval` also accept `0ms`. Positive durations shorter than `1ms` are invalid. Longer durations are truncated to whole milliseconds.
+
+On JDK 21+, `spring.threads.virtual.enabled=true` selects virtual threads for both poller executors. For a non-web application, set `spring.main.keep-alive=true` if no other thread keeps the JVM alive.
 
 ## 1. Startup
 
@@ -73,7 +88,37 @@ flowchart TB
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-Named beans `adaptivePollerIdleBackOff` and `adaptivePollerErrorBackOff` each replace the corresponding policy built from properties in the same context. Spring Boot selects the platform or virtual thread builders. The two local executors are named, replaceable and excluded from default candidate selection. A coordinator executes synchronous `claim` calls, while workers execute synchronous `process` calls and callbacks. See [executor requirements](../README.md#threads-and-parallelism).
+Spring Boot selects the platform or virtual thread builders. The starter reserves `adaptivePollerCoordinatorExecutor` for serialized claims and `adaptivePollerWorkerExecutor` for processing and callbacks. Spring manages their lifecycle. Both beans use `defaultCandidate = false` so ordinary application tasks keep their own executor. With Spring Boot's default settings, a conflicting bean name fails startup.
+
+On platform threads the coordinator uses one thread and the worker pool is sized to `max-concurrency`. Virtual threads use the same limit on occupied slots.
+
+### Java handler
+
+Register one handler per application context. All four methods support checked exceptions, and the two callbacks have default implementations.
+
+```java
+import io.github.rbleuse.poller.handler.PollingHandler;
+import org.springframework.stereotype.Component;
+import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+
+@Component
+class TaskHandler implements PollingHandler<String> {
+    private final LinkedBlockingQueue<String> tasks = new LinkedBlockingQueue<>(List.of("one", "two"));
+
+    @Override
+    public List<String> claim(int limit) throws Exception {
+        var batch = new java.util.ArrayList<String>();
+        tasks.drainTo(batch, limit);
+        return batch;
+    }
+
+    @Override
+    public void process(String item) throws Exception {
+        System.out.println("Processing " + item);
+    }
+}
+```
 
 ## 2. Claim and refill
 
@@ -101,7 +146,7 @@ flowchart TB
     claim("<b>pollOnce(limit)</b><br/>Call handler.claim(limit) and capture the MDC"):::base
     reset("Reset error backoff after a successful claim"):::base
     empty("⏱ <b>Wait up to idle.next()</b>"):::wait
-    dispatch("⚙ Reset idle backoff<br/><b>dispatch(items)</b><br/>Reserve a slot before submitting each task"):::work
+    batch("⚙ <b>handleBatch()</b><br/>Reset idle backoff and reserve a slot before each submission"):::work
     partial("⏱ <b>Wait up to poll-interval</b>"):::wait
     retry("Log the failure and wait<br/>for the next error delay"):::failure
     fatal("Record the first failure and interrupt siblings<br/>Publish BROKEN if enabled"):::failure
@@ -112,13 +157,13 @@ flowchart TB
     claim -->|"Returned a batch"| reset
     claim -->|"Recoverable failure"| retry
     reset -->|"Empty"| empty
-    reset -->|"Nonempty"| dispatch
-    dispatch -->|"Batch size at least the requested limit"| slots
-    dispatch -->|"Batch size below the requested limit"| partial
-    dispatch -->|"Recoverable batch iteration failure"| retry
+    reset -->|"Nonempty"| batch
+    batch -->|"Batch size at least the requested limit"| slots
+    batch -->|"Batch size below the requested limit"| partial
+    batch -->|"Recoverable batch iteration failure"| retry
     empty & partial -->|"Timeout, eligible signal or stop()"| slots
     retry -->|"Timeout or stop()"| slots
-    claim & dispatch & empty & retry -.->|"Fatal error in the failure, a cause or a suppressed exception"| fatal
+    claim & batch & empty & retry -.->|"Fatal error in the failure, a cause or a suppressed exception"| fatal
 
     classDef base fill:#232528,stroke:#73849b,stroke-width:2px,color:#fff
     classDef control fill:#1b2433,stroke:#6895d0,stroke-width:2px,color:#fff
@@ -131,7 +176,7 @@ A private `MutableStateFlow` holds free slots, the pending signal, the stop flag
 
 By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A signal stays pending through the refill wait. Setting `refill-max-wait` to zero skips the window.
 
-`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a failure iterating the batch. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it or when it appears as a cause or suppressed exception. The poller publishes the failure before it waits for cancelled workers to finish.
+`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `handleBatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a failure iterating the batch. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it or when it appears as a cause or suppressed exception. The poller publishes the failure before it waits for cancelled workers to finish.
 
 ## 3. Local notifications
 
@@ -186,7 +231,7 @@ Signals coalesce until the next request snapshot. A signal arriving after that s
 
 Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. The [poller](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt) reserves a slot before launching each child. A worker executes `process` and the appropriate callback in the same task. The handler must wait for any child tasks and propagate their failures. A detached task can finish after acknowledgment. A recoverable callback failure is logged once, without a fallback callback.
 
-The poller captures the caller's MDC at startup. Each claim has its own `MDCContext` and supplies the entire map visible at return to its workers. The coroutine context restores the previous map on each thread. See [MDC propagation](../README.md#logging) for child tasks created by a handler.
+The poller captures the caller's MDC at startup. Each claim has its own `MDCContext` and supplies the entire map visible at return to its workers. The coroutine context restores the previous map on each thread. Set application keys such as `pollId` inside `claim` and keep them until it returns. For child work created by a handler, pass `MDCContext()` to coroutines or use a separate executor with an MDC task decorator. Wait for the child work to complete before returning.
 
 ```mermaid
 ---
@@ -212,7 +257,8 @@ flowchart TB
     release("Release the slot exactly once<br/>when the child job completes"):::control
 
     take --> processItem
-    take -.->|"Cancelled before start, including rejection"| release
+    take -.->|"Cancelled before start or rejected with RejectedExecutionException"| release
+    take -.->|"Other submission failure while running"| fatal
     processItem -->|"Processing succeeded and worker active"| success
     processItem -->|"Recoverable failure and worker active"| failure
     processItem & success & failure -.->|"Worker cancelled without a fatal error"| release
@@ -229,7 +275,9 @@ flowchart TB
 
 Both callbacks default to no-ops. The application owns retries for individual items, including recovery when a callback fails and delaying retries when an item would otherwise be immediately claimable again. If the worker executor throws `RejectedExecutionException`, the dispatcher cancels that child. The handler and callbacks are skipped for that item. Polling continues with the normal capacity rules. There is no claim error backoff for that rejection.
 
-The coordinator has one extra check at its executor boundary. A dispatcher can send a cancelled continuation to a fallback thread to finish cleanup. When a polling timeout expires, its cancellation can mask the rejection and let the next claim run on that fallback thread. The adapter therefore cancels the entire run on an unexpected coordinator rejection and reports the original cause to Spring. This covers startup, wake-up by a signal and wake-up by a deadline. A requested stop suppresses liveness reporting for executor rejection.
+Both executors use the same adapter. While polling is active, any failure submitting the coordinator stops the run, including rejection at startup, on a signal or at a deadline. A worker submission failure also stops the run unless it is a `RejectedExecutionException`. For example, a `TaskDecorator` can throw an `IllegalStateException` before the task starts. The poller records the original cause, cancels the run and reports `BROKEN` when enabled. A requested stop suppresses liveness reporting for submission failures.
+
+The adapter passes submission failures to the coroutine dispatcher as `RejectedExecutionException` so cancelled continuations can finish cleanup and release occupied slots. Cancelling the run before handing off a failed coordinator submission also prevents a timeout from masking the failure and starting another claim on a fallback thread. The [lifecycle tests](../src/test/kotlin/io/github/rbleuse/poller/AdaptivePollerTest.kt) cover both submission paths.
 
 A queued child can finish cancellation when the executor delivers its continuation. The job can remain incomplete and its slot occupied until then. Silently discarding an accepted task may prevent the run from completing. Use recoverable reservations for rejected work, forced cancellation and crashes.
 
@@ -271,13 +319,13 @@ Blue bars show idle backoff after empty batches. The green bar shows the polling
 
 With the default [backoff settings](../src/main/kotlin/io/github/rbleuse/poller/configuration/AdaptivePollerProperties.kt), both idle and error delays double from 1 s to a maximum of 10 s. The sequences advance independently. A nonempty batch or a consumed notification resets the idle sequence. Any successful claim, including an empty one, resets the error sequence. The partial batch in the chart resets idle backoff and waits up to `poll-interval` (1 s by default).
 
-If a custom policy returns a nonpositive delay, including `STOP`, or throws a recoverable exception, the loop uses `poll-interval` for that wait and starts a fresh execution the next time it needs that policy.
+To customize delays, declare a local Spring `BackOff` bean named `adaptivePollerIdleBackOff` or `adaptivePollerErrorBackOff`. Each call to `start()` should create a fresh execution. If a custom policy returns a nonpositive delay, including `STOP`, or throws a recoverable exception, the loop uses `poll-interval` for that wait and starts a fresh execution the next time it needs that policy.
 
 ## 6. Graceful shutdown
 
 [AdaptivePoller.stop(callback)](../src/main/kotlin/io/github/rbleuse/poller/AdaptivePoller.kt) wakes the loop and runs the callback when all tracked tasks finish. A claim admitted before the stop request can finish and its entire result is processed under the same capacity limit.
 
-The poller uses the default `SmartLifecycle` phase (`Int.MAX_VALUE`). Give lifecycle handlers and clients that need to stay open through callbacks a lower phase, such as `0`. Spring starts lower phases first and waits for higher phases to finish stopping before moving to lower phases, up to the phase timeout. Beans in the same phase can stop concurrently.
+Configure `spring.lifecycle.timeout-per-shutdown-phase` to allow time for in-flight requests and callbacks. Set client I/O timeouts and use recoverable reservations so another instance can reclaim work after a crash. The poller uses the default `SmartLifecycle` phase (`Int.MAX_VALUE`). Give lifecycle handlers and clients that need to stay open through callbacks a lower phase, such as `0`. Spring starts lower phases first and waits for higher phases to finish stopping before moving to lower phases, up to the phase timeout. Beans in the same phase can stop concurrently.
 
 ```mermaid
 ---
@@ -362,7 +410,7 @@ xychart-beta
 flowchart TD
     endRun{"Why did the run stop?"}
     expected("Requested stop or destruction")
-    failure("First fatal error or unexpected coordinator exit")
+    failure("Fatal error, unexpected coordinator exit<br/>or submission failure that stops the run")
     enabled{"adaptive-poller.liveness.enabled?"}
     publish("Publish BROKEN with the original cause")
     ready{"Local ApplicationReadyEvent and Boot<br/>overwrote this run's failure with CORRECT?"}
@@ -376,4 +424,22 @@ flowchart TD
     ready -->|No| done
 ```
 
-`AdaptivePoller` uses the application context's event publisher. Publication errors are logged separately. A recoverable error, an idle loop or a saturated worker pool leaves the run alive. The poller never changes readiness or publishes a healthy state. See [probe configuration](../README.md#liveness-and-kubernetes) and [the liveness tests without Actuator](../src/test/kotlin/io/github/rbleuse/poller/LivenessTest.kt).
+`AdaptivePoller` uses the application context's event publisher. Publication errors are logged separately. A recoverable error, an idle loop or a saturated worker pool leaves the run alive. The poller never changes readiness or publishes a healthy state. See [probe configuration](#kubernetes-probe) and [the liveness tests without Actuator](../src/test/kotlin/io/github/rbleuse/poller/LivenessTest.kt).
+
+### Kubernetes probe
+
+Spring Boot records `BROKEN` for the entire application, even without Actuator. A hung handler can keep the poller alive, so use bounded I/O timeouts.
+
+For HTTP probes, add Actuator and a web server in the application. Enable `management.endpoint.health.probes.enabled=true`, retain `livenessState` in a customized liveness group and allow the kubelet to reach the endpoint. Example container configuration for the default management path on port 8080 follows.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /actuator/health/liveness
+    port: 8080
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+```
+
+With standard mappings the response changes from 200 to 503. Three consecutive failures here prompt the kubelet to restart the container in the same Pod according to its restart policy. An event alone or a readiness probe alone cannot trigger that restart. Avoid probing aggregate health that includes external services. Adjust thresholds, use a startup probe for slow applications and alert on repeated restarts.
