@@ -488,13 +488,15 @@ class AdaptivePollerAutoConfigurationTest {
     }
 
     @Test
-    fun `component scanning does not load metrics when the poller is disabled`() {
+    fun `component scanning does not load executors or metrics when the poller is disabled`() {
         AnnotationConfigApplicationContext().use { ctx ->
             TestPropertyValues.of("adaptive-poller.enabled=false").applyTo(ctx)
             ctx.register(ScanningApplication::class.java, IdleHandler::class.java, SimpleMeterRegistry::class.java)
             ctx.refresh()
 
             ctx.getBeansOfType(PollingTrigger::class.java).isEmpty() shouldBe true
+            ctx.containsBean("adaptivePollerCoordinatorExecutor") shouldBe false
+            ctx.containsBean("adaptivePollerWorkerExecutor") shouldBe false
             ctx.containsBean("adaptivePollerMetrics") shouldBe false
         }
     }
