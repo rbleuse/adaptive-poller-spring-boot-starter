@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
+import org.springframework.beans.factory.getBean
 import org.springframework.boot.SpringApplication
 import org.springframework.boot.WebApplicationType
 import org.springframework.boot.availability.ApplicationAvailability
@@ -80,9 +81,9 @@ class LivenessTest {
     private fun ConfigurableApplicationContext.failAfterStartup() {
         firstClaim.await(5, TimeUnit.SECONDS) shouldBe true
         fail = true
-        getBean(PollingTrigger::class.java).trigger()
-        val run = getBean(PollerControl::class.java).current!!
-        run.completion.awaitCompletion()
+        getBean<PollingTrigger>().trigger()
+        val run = getBean<PollerControl>().current!!
+        getBean<AdaptivePoller>().job!!.awaitCompletion()
         run.failure shouldBe fatal
     }
 
@@ -95,7 +96,7 @@ class LivenessTest {
             )
         paths.forEach { javaClass.classLoader.getResource(it) shouldBe null }
         launch().use {
-            val availability = it.getBean(ApplicationAvailability::class.java)
+            val availability = it.getBean<ApplicationAvailability>()
             availability.livenessState shouldBe LivenessState.CORRECT
             it.failAfterStartup()
             availability.livenessState shouldBe LivenessState.BROKEN
@@ -107,7 +108,7 @@ class LivenessTest {
     @Test
     fun `Boot can overwrite an early failure and the ready event restores it`() {
         launch(early = true).use {
-            it.getBean(ApplicationAvailability::class.java).livenessState shouldBe LivenessState.BROKEN
+            it.getBean<ApplicationAvailability>().livenessState shouldBe LivenessState.BROKEN
             events.toList() shouldBe listOf(LivenessState.BROKEN, LivenessState.CORRECT, LivenessState.BROKEN)
         }
     }
@@ -119,7 +120,7 @@ class LivenessTest {
         launch(args = options).use {
             firstClaim.await(5, TimeUnit.SECONDS) shouldBe true
             if (!normal) it.failAfterStartup()
-            it.getBean(ApplicationAvailability::class.java).livenessState shouldBe LivenessState.CORRECT
+            it.getBean<ApplicationAvailability>().livenessState shouldBe LivenessState.CORRECT
         }
         events.toList() shouldBe listOf(LivenessState.CORRECT)
     }

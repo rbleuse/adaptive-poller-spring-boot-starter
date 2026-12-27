@@ -78,10 +78,10 @@ class PollerLoggingTest {
 
         val backoff = FixedBackOff(1, 1)
         poller = Poller(handler, properties, backoff, backoff, workers)
+        coordinator.submit { MDC.put("existing", "value") }.get()
+        val job = runBlocking(MDCContext(parent)) { poller.start(coordinator) }
         try {
-            coordinator.submit { MDC.put("existing", "value") }.get()
-            runBlocking(MDCContext(parent)) { poller.start(coordinator) }
-            poller.completion.awaitCompletion()
+            job.awaitCompletion()
             poller.failure shouldBe null
             before shouldBe List(4) { parent }
             for (item in 1..3) {
@@ -100,7 +100,7 @@ class PollerLoggingTest {
                 }
             }.map { it.get() } shouldBe listOf(null, null)
         } finally {
-            poller.completion.cancel()
+            job.cancel()
             workers.shutdownNow()
             coordinator.shutdownNow()
         }

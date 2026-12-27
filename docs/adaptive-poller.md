@@ -16,13 +16,12 @@ The public contract is synchronous. Java and Kotlin handlers can block while the
 
 The executor-only implementation at `1fa13ed` coordinated waits with a lock, a condition and `PollClock`. It also tracked tasks and restored MDC manually. The hybrid reuses the timing rules from `main` at `743c130` and delegates those mechanisms to coroutines. Tests advance virtual time through the same waits used in production.
 
-Together, `Poller.kt`, `AdaptivePoller.kt` and the former `PollerMdc.kt` went from 387 lines in the executor-only implementation to 289. The original two files on `main` were 272 lines. These counts include comments and imports and exclude auto-configuration, tests and documentation. The hybrid adds integration code to the original engine for blocking handlers, executor rejection and liveness.
+### How the dispatchers work
 
-### Why keep a coordinator and worker jobs?
-
-- One Spring coordinator runs the loop with `runBlocking`. Idle waits park it. On platform threads that costs one dedicated thread per poller, including when idle. It keeps claims independent of worker saturation.
-- A child job is registered **before** submission. Spring starts it on the selected worker thread. `Dispatchers.Unconfined` avoids a second handoff. Keep the worker path synchronous. Adding a suspending handler would allow it to resume elsewhere.
-- Lazy start lets cancellation release queued slots even when the executor discards its queue during shutdown. A submission that throws releases its slot and enters error backoff. The worker holds its slot through the outcome callback.
+- Spring owns both executors. The poller adapts them with `asCoroutineDispatcher()`. The coordinator launches once and suspends while waiting for capacity, a signal or a deadline. The executor can run another task during that wait. A platform pool can keep an idle thread alive.
+- Each item runs in a child job on the worker dispatcher with the batch MDC. The job returned by the coordinator's `launch` tracks the entire run, including its children. Completing a worker releases its slot.
+- The poller checks its own job after each handler call. A client can throw `CancellationException` or `InterruptedException` while the job is active. The coordinator retries a failed claim after backoff. A worker reports a failed item to `onProcessFailure` with the original cause. Both paths leave other workers running.
+- Spring's `stop(callback)` registers a completion handler. The only production `runBlocking` bridges the synchronous `stop()` to `job.join()`, outside the lifecycle lock.
 - Normal shutdown closes admission and waits for children. Destruction cancels the parent job and `runInterruptible` requests interruption. A handler that ignores interruption can outlive Spring's grace period. A late return skips its callback. Applications need bounded I/O and recoverable leases.
 - The first fatal failure cancels siblings and publishes `BROKEN` by default, even while another worker is unwinding. A handler that never returns can still stall the loop without a fatal error. See [probe configuration](../README.md#liveness-and-kubernetes).
 
@@ -116,7 +115,7 @@ flowchart TB
     reset -->|"Nonempty"| dispatch
     dispatch -->|"Batch size at least the requested limit"| slots
     dispatch -->|"Batch size below the requested limit"| partial
-    dispatch -->|"Recoverable failure"| retry
+    dispatch -->|"Recoverable batch iteration failure"| retry
     empty & partial -->|"Timeout, eligible signal or stop()"| slots
     retry -->|"Timeout or stop()"| slots
     claim & dispatch & empty & retry -.->|"Fatal error in the failure, a cause or a suppressed exception"| fatal
@@ -132,7 +131,7 @@ A private `MutableStateFlow` holds free slots, the pending signal, the stop flag
 
 By default the refill threshold is the smaller of 10 and `max-concurrency`. The 100 ms refill window starts when `awaitClaimCapacity()` observes the first free slot below that threshold. At zero capacity the loop waits for a slot or a stop request. A signal stays pending through the refill wait. Setting `refill-max-wait` to zero skips the window.
 
-`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a recoverable dispatch failure. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it or when it appears as a cause or suppressed exception. The poller publishes the failure before it waits for cancelled workers to finish.
+`claim(limit)` should return a stable list of at most `limit` items. If it returns extra items, `dispatch()` waits for slots as needed and submits the entire batch before the loop considers another claim. Workers already launched can continue during the next claim or an error delay, including after a failure iterating the batch. A `VirtualMachineError` or `LinkageError` ends the run, including when a custom backoff throws it or when it appears as a cause or suppressed exception. The poller publishes the failure before it waits for cancelled workers to finish.
 
 ## 3. Local notifications
 
@@ -170,7 +169,7 @@ sequenceDiagram
         Note over P: Once the window ends, a pending signal ends the pause.<br/>The pause deadline or stop can end it earlier.
     else Full batch after dispatch
         Note over P: Proceed directly to the capacity check.
-    else Recoverable claim or dispatch failure
+    else Recoverable claim or batch iteration failure
         Note over P: Error backoff waits for its deadline or stop.
     end
     opt Loop continues
@@ -185,7 +184,7 @@ Signals coalesce until the next request snapshot. A signal arriving after that s
 
 ## 4. Processing and callbacks
 
-Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. The [poller](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt) registers each task before submission. A worker executes `process` and the appropriate callback in the same task. The handler must wait for any child tasks and propagate their failures. A detached task can finish after acknowledgment. A recoverable callback failure is logged once, without a fallback callback.
+Each worker holds one slot from before it starts until completion, including its callback. The gauge tracks these occupied slots. The [poller](../src/main/kotlin/io/github/rbleuse/poller/Poller.kt) reserves a slot before launching each child. A worker executes `process` and the appropriate callback in the same task. The handler must wait for any child tasks and propagate their failures. A detached task can finish after acknowledgment. A recoverable callback failure is logged once, without a fallback callback.
 
 The poller captures the caller's MDC at startup. Each claim has its own `MDCContext` and supplies the entire map visible at return to its workers. The coroutine context restores the previous map on each thread. See [MDC propagation](../README.md#logging) for child tasks created by a handler.
 
@@ -210,10 +209,10 @@ flowchart TB
     failure("<b>onProcessFailure(item, cause)</b>"):::failure
     log("Log callback failure"):::failure
     fatal("Record the first failure and interrupt siblings<br/>Publish BROKEN if enabled"):::failure
-    release("Release the slot exactly once<br/>on abandonment or actual return"):::control
+    release("Release the slot exactly once<br/>when the child job completes"):::control
 
     take --> processItem
-    take -.->|"Rejected or abandoned before start"| release
+    take -.->|"Cancelled before start, including rejection"| release
     processItem -->|"Processing succeeded and worker active"| success
     processItem -->|"Recoverable failure and worker active"| failure
     processItem & success & failure -.->|"Worker cancelled without a fatal error"| release
@@ -228,7 +227,11 @@ flowchart TB
     classDef failure fill:#311919,stroke:#ee4040,stroke-width:2px,color:#fff
 ```
 
-Both callbacks default to no-ops. The application owns retries for individual items, including recovery when a callback fails and delaying retries when an item would otherwise be immediately claimable again. A rejected submission releases its slot immediately. A lazy child job is attached before submission. Spring starts it on a worker thread. Cancellation can complete a queued child even if its executor never delivers it. A late start then does nothing. Each child's completion releases its slot exactly once, including after a running handler ignores interruption and later returns. Persistent reservations must support recovery after forced cancellation or a crash.
+Both callbacks default to no-ops. The application owns retries for individual items, including recovery when a callback fails and delaying retries when an item would otherwise be immediately claimable again. If the worker executor throws `RejectedExecutionException`, the dispatcher cancels that child. The handler and callbacks are skipped for that item. Polling continues with the normal capacity rules. There is no claim error backoff for that rejection.
+
+The coordinator has one extra check at its executor boundary. A dispatcher can send a cancelled continuation to a fallback thread to finish cleanup. When a polling timeout expires, its cancellation can mask the rejection and let the next claim run on that fallback thread. The adapter therefore cancels the entire run on an unexpected coordinator rejection and reports the original cause to Spring. This covers startup, wake-up by a signal and wake-up by a deadline. A requested stop suppresses liveness reporting for executor rejection.
+
+A queued child can finish cancellation when the executor delivers its continuation. The job can remain incomplete and its slot occupied until then. Silently discarding an accepted task may prevent the run from completing. Use recoverable reservations for rejected work, forced cancellation and crashes.
 
 ## 5. Time between claims
 

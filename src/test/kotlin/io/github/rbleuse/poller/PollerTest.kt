@@ -26,8 +26,9 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.milliseconds
 
-internal fun Job.awaitCompletion() = runBlocking { withTimeout(5000L) { join() } }
+internal fun Job.awaitCompletion() = runBlocking { withTimeout(5000L.milliseconds) { join() } }
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PollerTest {
@@ -54,10 +55,11 @@ class PollerTest {
     private val workers = Executors.newFixedThreadPool(4)
     private val coordinator = Executors.newSingleThreadExecutor()
     private lateinit var poller: Poller<Int>
+    private lateinit var job: Job
 
     @AfterEach
     fun close() {
-        if (::poller.isInitialized) poller.completion.cancel()
+        if (::job.isInitialized) job.cancel()
         workers.shutdownNow()
         coordinator.shutdownNow()
     }
@@ -73,7 +75,7 @@ class PollerTest {
     }
 
     private fun finish(failure: Throwable? = null) {
-        poller.completion.awaitCompletion()
+        job.awaitCompletion()
         poller.failure shouldBe failure
         poller.inFlight shouldBe 0
     }
@@ -98,7 +100,7 @@ class PollerTest {
                 if (schedule.hasNext()) {
                     val at = schedule.next()
                     launch {
-                        delay(at - time.currentTime)
+                        delay((at - time.currentTime).milliseconds)
                         task.run()
                     }
                 } else {
@@ -114,7 +116,7 @@ class PollerTest {
         createPoller(work, settings, executor, idle, errors)
         signals.forEach {
             launch {
-                delay(it)
+                delay(it.milliseconds)
                 poller.trigger()
             }
         }
@@ -286,22 +288,64 @@ class PollerTest {
         times shouldBe listOf(0L, 1000L)
     }
 
-    @Test
-    fun `a handler interruption while the worker is active reaches the failure callback unchanged`() {
-        val cause = InterruptedException("client interrupted")
-        val failures = ConcurrentLinkedQueue<Throwable>()
+    @ParameterizedTest
+    @ValueSource(strings = ["failure", "interrupted", "cancelled"])
+    fun `handler failures allow the next claim while another item is still processing`(reason: String) {
+        val cause =
+            when (reason) {
+                "interrupted" -> InterruptedException(reason)
+                "cancelled" -> CancellationException(reason)
+                else -> IllegalStateException(reason)
+            }
+        val started = CountDownLatch(1)
+        val recovered = CountDownLatch(1)
+        val limits = mutableListOf<Int>()
+        val successes = ConcurrentLinkedQueue<Int>()
+        val failures = ConcurrentLinkedQueue<Pair<Int, Throwable>>()
         val work =
             handler(
-                claim = {
-                    poller.stop()
-                    listOf(1)
+                claim = { limit ->
+                    limits.add(limit)
+                    when (limits.size) {
+                        1 -> {
+                            listOf(1, 2)
+                        }
+
+                        2 -> {
+                            throw cause
+                        }
+
+                        else -> {
+                            poller.stop()
+                            listOf(3)
+                        }
+                    }
                 },
-                onFailure = { _, failure -> failures.add(failure) },
-            ) { throw cause }
-        createPoller(work)
-        poller.start(coordinator)
+                onSuccess = { successes.add(it) },
+                onFailure = { item, failure -> failures.add(item to failure) },
+            ) { item ->
+                when (item) {
+                    1 -> {
+                        started.countDown()
+                        check(recovered.await(5, TimeUnit.SECONDS))
+                    }
+
+                    2 -> {
+                        check(started.await(5, TimeUnit.SECONDS))
+                        throw cause
+                    }
+
+                    3 -> {
+                        recovered.countDown()
+                    }
+                }
+            }
+        createPoller(work, AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1), errors = FixedBackOff(1, 1))
+        job = poller.start(coordinator)
         finish()
-        failures.single() shouldBe cause
+        limits shouldBe listOf(2, 1, 1)
+        failures.toList() shouldBe listOf(2 to cause)
+        successes.sorted() shouldBe listOf(1, 3)
     }
 
     @Test
@@ -334,7 +378,7 @@ class PollerTest {
                 }
             },
         )
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         claimed.await(5, TimeUnit.SECONDS) shouldBe true
         poller.stop()
         finish()
@@ -381,7 +425,7 @@ class PollerTest {
                 if (item == 1 && stage == "failure") throw error
             }
         createPoller(work, single)
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         finish()
 
         successes.toList() shouldBe if (stage == "success") listOf(1, 2) else listOf(2)
@@ -410,7 +454,7 @@ class PollerTest {
                 check(poller.inFlight in 1..2)
             }
         createPoller(work, AdaptivePollerProperties(maxConcurrency = 2))
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         entered.await(5, TimeUnit.SECONDS) shouldBe true
         poller.stop()
         poller.trigger()
@@ -440,10 +484,10 @@ class PollerTest {
             createPoller(
                 work,
                 AdaptivePollerProperties(maxConcurrency = 3, refillThreshold = 1),
-                Executor { task ->
+                { task ->
                     val at = schedule.next()
                     launch {
-                        delay(at - time.currentTime)
+                        delay((at - time.currentTime).milliseconds)
                         task.run()
                     }
                 },
@@ -457,57 +501,44 @@ class PollerTest {
         }
 
     @Test
-    fun `forced cancellation stops batch submission and releases the queued worker slot`() {
-        val visited = mutableListOf<Int>()
+    fun `a queued worker skips the handler and releases its slot when delivered after cancellation`() {
         val processed = mutableListOf<Int>()
-        var occupied = 0
-        val queued = mutableListOf<Runnable>()
-        val batch =
-            object : AbstractList<Int>() {
-                override val size = 4
-
-                override fun get(index: Int): Int {
-                    visited.add(index)
-                    if (index == 1) {
-                        occupied = poller.inFlight
-                        poller.completion.cancel()
-                    }
-                    return index
-                }
-            }
-        createPoller(handler({ batch }) { processed.add(it) }, executor = Executor { queued.add(it) })
-        poller.start(coordinator)
+        val queued = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        createPoller(handler({ listOf(1, 2) }) { processed.add(it) }, single, { queued.add(it) })
+        job = poller.start(coordinator)
+        val task = queued.poll(5, TimeUnit.SECONDS)!!
+        poller.stop()
+        job.cancel()
+        poller.inFlight shouldBe 1
+        job.isCompleted shouldBe false
+        task.run()
         finish()
-        queued.single().run()
-        occupied shouldBe 1
-        visited shouldBe listOf(0, 1)
+        queued.isEmpty() shouldBe true
         processed.isEmpty() shouldBe true
-        poller.inFlight shouldBe 0
     }
 
     @Test
-    fun `a rejected submission releases its slot and backs off`() =
-        runTest {
-            var attempts = 0
-            val processed = mutableListOf<Int>()
-            val executor =
-                Executor { task ->
-                    if (++attempts == 1) throw RejectedExecutionException()
-                    task.run()
-                }
-            createPoller(
-                handler({
-                    if (attempts == 1) poller.stop()
-                    listOf(attempts + 1)
-                }) { processed.add(it) },
-                single,
-                executor,
-            )
-            poller.run()
-            poller.inFlight shouldBe 0
-            processed shouldBe listOf(2)
-            testScheduler.currentTime shouldBe 1000L
-        }
+    fun `a rejected worker releases its slot and the next item can run`() {
+        var attempts = 0
+        val processed = mutableListOf<Int>()
+        val executor =
+            Executor { task ->
+                if (++attempts == 1) throw RejectedExecutionException()
+                task.run()
+            }
+        createPoller(
+            handler({
+                if (attempts == 1) poller.stop()
+                listOf(attempts + 1)
+            }) { processed.add(it) },
+            single,
+            executor,
+            errors = { throw InternalError("worker rejection must not enter claim backoff") },
+        )
+        job = poller.start(coordinator)
+        finish()
+        processed shouldBe listOf(2)
+    }
 
     @Test
     fun `forced cancellation interrupts error delay without retry`() {
@@ -525,9 +556,10 @@ class PollerTest {
                         .BackOffExecution { 60000L }
                 },
         )
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         waiting.await(5, TimeUnit.SECONDS) shouldBe true
-        poller.completion.cancel()
+        poller.stop()
+        job.cancel()
         finish()
         calls shouldBe 1
     }
@@ -552,15 +584,16 @@ class PollerTest {
                 }
             }
         createPoller(work, AdaptivePollerProperties(maxConcurrency = 2))
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         started.await(5, TimeUnit.SECONDS) shouldBe true
         poller.inFlight shouldBe 2
-        poller.completion.cancel()
+        poller.stop()
+        job.cancel()
         interrupted.await(5, TimeUnit.SECONDS) shouldBe true
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (poller.inFlight == 2 && System.nanoTime() < deadline) Thread.yield()
         poller.inFlight shouldBe 1
-        poller.completion.isCompleted shouldBe false
+        job.isCompleted shouldBe false
         release.countDown()
         finish()
         returned.count shouldBe 0L
@@ -604,7 +637,7 @@ class PollerTest {
             idle = if (stage == "idle") broken else single.createIdleBackoff(),
             errors = if (stage == "error") broken else single.createErrorBackoff(),
         )
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         finish(fatal)
         claims shouldBe 1
         callbacks shouldBe if (stage in listOf("success", "failure")) 1 else 0
@@ -629,7 +662,7 @@ class PollerTest {
             },
             AdaptivePollerProperties(maxConcurrency = 2, refillThreshold = 1),
         )
-        poller.start(coordinator)
+        job = poller.start(coordinator)
         finish(cause)
         calls shouldBe 1
     }

@@ -38,9 +38,11 @@ class AdaptivePollerTest {
             refresh()
         }
 
+    private var lifecycle: AdaptivePoller? = null
+
     @AfterEach
     fun close() {
-        control.current?.completion?.cancel()
+        lifecycle?.destroy()
         coordinator.shutdownNow()
         workers.shutdownNow()
         context.close()
@@ -61,7 +63,7 @@ class AdaptivePollerTest {
         executor,
         workers,
         context,
-    )
+    ).also { lifecycle = it }
 
     @ParameterizedTest
     @ValueSource(booleans = [true, false])
@@ -226,7 +228,7 @@ class AdaptivePollerTest {
     }
 
     @Test
-    fun `destroy abandons a queued coordinator even if its executor runs it later`() {
+    fun `destroy cancels a queued coordinator and waits for delivery before restart`() {
         var claims = 0
         val handler =
             object : PollingHandler<Int> {
@@ -241,37 +243,39 @@ class AdaptivePollerTest {
         val poller = createPoller(handler, executor = Executor { queued.add(it) })
         poller.start()
         poller.destroy()
-        poller.isRunning shouldBe false
+        poller.isRunning shouldBe true
         poller.start()
+        queued.size shouldBe 1
         queued.remove().run()
         claims shouldBe 0
-        poller.isRunning shouldBe true
-        poller.destroy()
+        poller.isRunning shouldBe false
         failures.isEmpty() shouldBe true
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["return", "interrupted", "rejected"])
-    fun `unexpected coordinator exit is signalled exactly once`(exit: String) {
+    @ValueSource(strings = ["startup", "resume", "deadline"])
+    fun `coordinator rejection is signalled exactly once`(exit: String) {
+        val reject = AtomicBoolean(exit == "startup")
         val executor =
-            when (exit) {
-                "rejected" -> Executor { throw RejectedExecutionException() }
-                else -> coordinator
+            Executor {
+                if (reject.getAndSet(true)) throw RejectedExecutionException()
+                coordinator.execute(it)
             }
         val handler =
             object : PollingHandler<Int> {
-                override fun claim(limit: Int): List<Int> {
-                    if (exit == "interrupted") throw InterruptedException()
-                    Thread.currentThread().interrupt()
-                    return listOf(1)
-                }
+                override fun claim(limit: Int) = emptyList<Int>()
 
                 override fun process(item: Int) = Unit
             }
         val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 1), executor)
         poller.start()
         val run = control.current!!
-        run.completion.awaitCompletion()
+        if (exit == "resume") {
+            coordinator.submit {}.get(5, TimeUnit.SECONDS)
+            control.trigger()
+        }
+        poller.job!!.awaitCompletion()
+        published.await(5, TimeUnit.SECONDS) shouldBe true
         failures.toList() shouldBe listOf(run.failure)
         poller.inFlight shouldBe 0
         poller.isRunning shouldBe false
@@ -302,7 +306,7 @@ class AdaptivePollerTest {
             }
         val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 1))
         poller.start()
-        control.current!!.completion.awaitCompletion()
+        poller.job!!.awaitCompletion()
         claims shouldBe 1
         control.current?.failure shouldBe fatal
         failures.toList() shouldBe listOf(fatal)
@@ -310,16 +314,25 @@ class AdaptivePollerTest {
     }
 
     @Test
-    fun `recoverable claim item and callback errors leave liveness untouched`() {
+    fun `a client interruption and recoverable item and callback failures leave liveness untouched`() {
         val failed = CountDownLatch(1)
         var calls = 0
         val handler =
             object : PollingHandler<Int> {
                 override fun claim(limit: Int): List<Int> =
                     when (++calls) {
-                        1 -> error("temporarily unavailable")
-                        2 -> listOf(1)
-                        else -> emptyList()
+                        1 -> {
+                            throw InterruptedException("client interrupted")
+                        }
+
+                        2 -> {
+                            Thread.currentThread().interrupt()
+                            listOf(1)
+                        }
+
+                        else -> {
+                            emptyList()
+                        }
                     }
 
                 override fun process(item: Int) = error("item")
@@ -344,13 +357,13 @@ class AdaptivePollerTest {
 
     @Test
     fun `stop wakes an idle coordinator and invokes each callback once`() {
-        val thread = CompletableFuture<Thread>()
+        val claimed = CountDownLatch(1)
         val calls = AtomicInteger()
         val handler =
             object : PollingHandler<Int> {
                 override fun claim(limit: Int): List<Int> {
                     calls.incrementAndGet()
-                    thread.complete(Thread.currentThread())
+                    claimed.countDown()
                     return emptyList()
                 }
 
@@ -366,10 +379,9 @@ class AdaptivePollerTest {
         poller.stop { stops.incrementAndGet() }
         stops.get() shouldBe 1
         poller.start()
-        val loop = thread.get(5, TimeUnit.SECONDS)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (loop.state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) Thread.yield()
-        loop.state shouldBe Thread.State.TIMED_WAITING
+        claimed.await(5, TimeUnit.SECONDS) shouldBe true
+        // The sole coordinator thread is available to service another task during the idle wait.
+        coordinator.submit<Int> { calls.get() }.get(5, TimeUnit.SECONDS) shouldBe 1
         val done = CountDownLatch(1)
         poller.stop {
             stops.incrementAndGet()
@@ -405,7 +417,7 @@ class AdaptivePollerTest {
                     started.countDown()
                     try {
                         CountDownLatch(1).await()
-                    } catch (expected: InterruptedException) {
+                    } catch (_: InterruptedException) {
                         interrupted.countDown()
                     }
                 }
@@ -419,7 +431,7 @@ class AdaptivePollerTest {
             releaseListener.countDown()
             poller.destroy()
         }
-        control.current!!.completion.awaitCompletion()
+        poller.job!!.awaitCompletion()
     }
 
     @Test
@@ -446,7 +458,7 @@ class AdaptivePollerTest {
         val poller = createPoller(handler, AdaptivePollerProperties(maxConcurrency = 2))
         poller.start()
         val run = control.current!!
-        run.completion.awaitCompletion()
+        poller.job!!.awaitCompletion()
         run.failure shouldBe first
         failures.toList() shouldBe listOf(first)
         run.inFlight shouldBe 0

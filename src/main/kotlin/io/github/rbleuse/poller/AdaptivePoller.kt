@@ -3,6 +3,7 @@ package io.github.rbleuse.poller
 import io.github.rbleuse.poller.configuration.AdaptivePollerProperties
 import io.github.rbleuse.poller.handler.PollingHandler
 import io.github.rbleuse.poller.trigger.PollingTrigger
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
@@ -44,20 +45,25 @@ internal class AdaptivePoller(
 
     val inFlight: Int get() = control.current?.inFlight ?: 0
 
-    override fun isRunning() = control.current?.completion?.isCompleted == false
+    var job: Job? = null
+        private set
 
+    @Synchronized
+    override fun isRunning() = job?.isCompleted == false
+
+    @Synchronized
     override fun start() {
-        val run =
-            synchronized(this) {
-                if (isRunning) return
-                Poller(resolveHandler(), properties, idleBackoff, errorBackoff, workers, ::publishFailure)
-                    .also { control.current = it }
-            }
-        run.start(coordinator)
+        if (isRunning) return
+        val run = Poller(resolveHandler(), properties, idleBackoff, errorBackoff, workers, ::publishFailure)
+        control.current = run
+        job = run.start(coordinator)
     }
 
     @Synchronized
-    private fun requestStop() = control.current?.also { it.stop() }?.completion
+    private fun requestStop(): Job? {
+        control.current?.stop()
+        return job
+    }
 
     override fun stop() {
         val job = requestStop() ?: return
