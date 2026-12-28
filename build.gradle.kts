@@ -6,7 +6,7 @@ plugins {
     `java-library`
     `maven-publish`
     kotlin("plugin.spring") version "2.5.0"
-    id("org.jetbrains.dokka") version "2.2.0"
+    id("org.jetbrains.dokka") version "2.3.1"
     id("org.jmailen.kotlinter") version "6.0.0"
     id("org.jetbrains.kotlinx.kover") version "0.9.11"
 }
@@ -36,30 +36,36 @@ kotlin {
     }
 }
 
+val testBootVersion = providers.gradleProperty("testBootVersion").getOrElse(libs.versions.spring.boot.get())
+
+// Tests select their own Boot BOM, and consumers manage their own Boot dependencies.
+val springBootDependencyManagement = configurations.create("springBootDependencyManagement") {
+    isCanBeConsumed = false
+    isCanBeResolved = false
+}
+configurations.compileClasspath { extendsFrom(springBootDependencyManagement) }
+configurations.runtimeClasspath { extendsFrom(springBootDependencyManagement) }
+
 dependencies {
+    add(springBootDependencyManagement.name, platform(libs.spring.boot.bom))
     api(libs.kotlin.stdlib)
-    compileOnly(platform(libs.spring.boot.bom))
     compileOnly(libs.spring.boot.autoconfigure)
     compileOnly(libs.micrometer.core)
     compileOnly(libs.slf4j.api)
     implementation(libs.kotlin.reflect)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.slf4j)
+    testImplementation(libs.kotlinx.coroutines.test)
 
-    testImplementation(platform(libs.spring.boot.bom))
+    testImplementation(platform("org.springframework.boot:spring-boot-dependencies:$testBootVersion"))
+    testImplementation("io.micrometer:context-propagation")
     testImplementation(libs.logback.classic)
     testImplementation(libs.micrometer.core)
     testImplementation(libs.spring.boot.autoconfigure)
     testImplementation(libs.spring.boot.test)
     testImplementation(libs.junit.jupiter)
-    testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.kotest.assertions.core)
-    testImplementation(libs.mockk)
     testRuntimeOnly(libs.junit.platform.launcher)
-}
-
-tasks.withType<Test>().configureEach {
-    useJUnitPlatform()
 }
 
 val testJava17 = tasks.register<Test>("testJava17") {
@@ -72,12 +78,32 @@ val testJava17 = tasks.register<Test>("testJava17") {
     shouldRunAfter(tasks.test)
 }
 
-tasks.check { dependsOn(testJava17) }
+val testJava21 = tasks.register<Test>("testJava21") {
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+    shouldRunAfter(testJava17)
+}
+
+tasks.withType<Test>().configureEach {
+    useJUnitPlatform()
+    doFirst {
+        check(classpath.any { it.name == "spring-boot-$testBootVersion.jar" }) {
+            "Expected Spring Boot $testBootVersion on the test classpath"
+        }
+    }
+}
+
+tasks.check { dependsOn(testJava17, testJava21) }
 
 kover {
     currentProject {
         instrumentation {
             disabledForTestTasks.add(testJava17.name)
+            disabledForTestTasks.add(testJava21.name)
         }
     }
     reports {
@@ -99,6 +125,9 @@ publishing {
         create<MavenPublication>("starter") {
             from(components["java"])
             artifact(dokkaJavadocJar)
+            versionMapping {
+                usage("java-runtime") { fromResolutionResult() }
+            }
         }
     }
 

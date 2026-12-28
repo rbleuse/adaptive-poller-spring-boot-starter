@@ -1,16 +1,17 @@
 package io.github.rbleuse.poller.configuration
 
+import io.github.rbleuse.poller.exponentialBackoff
+import io.github.rbleuse.poller.linearBackoff
 import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.util.backoff.BackOff
-import org.springframework.util.backoff.BackOffExecution
 import org.springframework.util.backoff.FixedBackOff
-import java.math.MathContext
 import java.time.Duration
 
 /**
  * Settings bound from the `adaptive-poller` configuration prefix.
  *
  * @property enabled whether to enable the starter's auto-configuration
+ * @property liveness publication of unexpected failures to Spring Boot
  * @property maxConcurrency maximum number of occupied processing slots per poller, including callbacks. Must be positive.
  * @property refillThreshold number of free slots that makes a refill eligible immediately. Must be between one and
  * [maxConcurrency] inclusive.
@@ -35,6 +36,7 @@ data class AdaptivePollerProperties(
     val minWakeInterval: Duration = Duration.ZERO,
     val idleBackoff: Backoff = Backoff(),
     val errorBackoff: Backoff = Backoff(),
+    val liveness: Liveness = Liveness(),
 ) {
     companion object {
         internal const val PREFIX = "adaptive-poller"
@@ -52,6 +54,11 @@ data class AdaptivePollerProperties(
     internal fun createIdleBackoff(): BackOff = idleBackoff.create("$PREFIX.idle-backoff")
 
     internal fun createErrorBackoff(): BackOff = errorBackoff.create("$PREFIX.error-backoff")
+
+    /** Publish BROKEN on unexpected termination unless explicitly disabled. */
+    data class Liveness(
+        val enabled: Boolean = true,
+    )
 
     /** Determines how consecutive delays change within a backoff sequence. */
     enum class Strategy {
@@ -98,33 +105,14 @@ data class AdaptivePollerProperties(
                     FixedBackOff(initial, FixedBackOff.UNLIMITED_ATTEMPTS)
                 }
 
-                Strategy.EXPONENTIAL -> {
-                    val ceiling = maxMillis().toBigDecimal()
-                    require(multiplier.isFinite() && multiplier >= 1) { "$propertyPath.multiplier must be finite and >= 1" }
-                    val factor = multiplier.toBigDecimal()
-                    BackOff {
-                        var next = initial.toBigDecimal()
-                        BackOffExecution {
-                            val current = next.toLong()
-                            if (next < ceiling) {
-                                next = next.multiply(factor, MathContext.DECIMAL128).min(ceiling)
-                            }
-                            current
-                        }
-                    }
+                Strategy.LINEAR -> {
+                    linearBackoff(initial, maxMillis(), increment.checkedMillis("$propertyPath.increment"))
                 }
 
-                Strategy.LINEAR -> {
+                Strategy.EXPONENTIAL -> {
                     val max = maxMillis()
-                    val step = increment.checkedMillis("$propertyPath.increment")
-                    BackOff {
-                        var next = initial
-                        BackOffExecution {
-                            val current = next
-                            next += minOf(step, max - next)
-                            current
-                        }
-                    }
+                    require(multiplier.isFinite() && multiplier >= 1) { "$propertyPath.multiplier must be finite and >= 1" }
+                    exponentialBackoff(initial, max, multiplier)
                 }
             }
         }
