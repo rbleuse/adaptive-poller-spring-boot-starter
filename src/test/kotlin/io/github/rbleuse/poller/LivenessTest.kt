@@ -27,7 +27,6 @@ import java.util.concurrent.TimeUnit
 class LivenessTest {
     private val events = CopyOnWriteArrayList<LivenessState>()
     private val failures = CopyOnWriteArrayList<PollerFailedEvent>()
-    private val broken = CountDownLatch(1)
     private val fatal = NoSuchMethodError("fatal")
     private val firstClaim = CountDownLatch(1)
 
@@ -52,14 +51,16 @@ class LivenessTest {
                 addInitializers({ it.beanFactory.registerSingleton("handler", work) })
                 addListeners(
                     ApplicationListener<ApplicationEvent> { event ->
-                        if (early && event is ApplicationStartedEvent) check(broken.await(5, TimeUnit.SECONDS))
+                        if (early && event is ApplicationStartedEvent) {
+                            // Let the poller finish publishing BROKEN before Boot publishes CORRECT.
+                            checkNotNull(event.applicationContext.getBean<AdaptivePoller>().job).awaitCompletion()
+                        }
                         if (event is PayloadApplicationEvent<*>) {
                             (event.payload as? PollerFailedEvent)?.let(failures::add)
                         }
                         if (event is AvailabilityChangeEvent<*>) {
                             val state = event.state
                             if (state is LivenessState) events.add(state)
-                            if (state == LivenessState.BROKEN) broken.countDown()
                         }
                     },
                 )
