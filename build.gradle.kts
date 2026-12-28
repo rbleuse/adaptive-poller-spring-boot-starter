@@ -38,9 +38,17 @@ kotlin {
 
 val testBootVersion = providers.gradleProperty("testBootVersion").getOrElse(libs.versions.spring.boot.get())
 
+// Tests select their own Boot BOM, and consumers manage their own Boot dependencies.
+val springBootDependencyManagement = configurations.create("springBootDependencyManagement") {
+    isCanBeConsumed = false
+    isCanBeResolved = false
+}
+configurations.compileClasspath { extendsFrom(springBootDependencyManagement) }
+configurations.runtimeClasspath { extendsFrom(springBootDependencyManagement) }
+
 dependencies {
+    add(springBootDependencyManagement.name, platform(libs.spring.boot.bom))
     api(libs.kotlin.stdlib)
-    compileOnly(platform(libs.spring.boot.bom))
     compileOnly(libs.spring.boot.autoconfigure)
     compileOnly(libs.micrometer.core)
     compileOnly(libs.slf4j.api)
@@ -117,6 +125,9 @@ publishing {
         create<MavenPublication>("starter") {
             from(components["java"])
             artifact(dokkaJavadocJar)
+            versionMapping {
+                usage("java-runtime") { fromResolutionResult() }
+            }
         }
     }
 
