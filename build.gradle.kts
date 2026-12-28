@@ -6,7 +6,7 @@ plugins {
     `java-library`
     `maven-publish`
     kotlin("plugin.spring") version "2.5.0"
-    id("org.jetbrains.dokka") version "2.2.0"
+    id("org.jetbrains.dokka") version "2.3.1"
     id("org.jmailen.kotlinter") version "6.0.0"
     id("org.jetbrains.kotlinx.kover") version "0.9.11"
 }
